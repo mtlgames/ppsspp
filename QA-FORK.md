@@ -1,6 +1,6 @@
 # PPSSPP build host
 
-Upstream PPSSPP with no code changes: this repo is a build host: it only publishes Windows builds of `PPSSPPHeadless` (upstream ships
+A build host for upstream PPSSPP, with no code changes: it only publishes Windows builds of `PPSSPPHeadless` (upstream ships
 none) for scripted test runs driven over the WebSocket debugger, by a harness such as the translate-retro-game skill's
 `psp.py`.
 
