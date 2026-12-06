@@ -2,6 +2,9 @@
 #include <cstdlib>
 #include <unistd.h>
 #include <pwd.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/utsname.h>
+#endif
 
 #include "ppsspp_config.h"
 #include <SDL3/SDL.h>
@@ -20,7 +23,10 @@ SDLJoystick *joystick = NULL;
 #include <thread>
 #include <locale>
 
+#if !PPSSPP_PLATFORM(SWITCH)
+// It runs an external program (zenity, kdialog...), and the Switch has none.
 #include "ext/portable-file-dialogs/portable-file-dialogs.h"
+#endif
 
 #include "ext/imgui/imgui.h"
 #include "ext/imgui/imgui_impl_platform.h"
@@ -28,6 +34,7 @@ SDLJoystick *joystick = NULL;
 #include "Common/System/System.h"
 #include "Common/System/Request.h"
 #include "Common/System/NativeApp.h"
+#include "Common/GPU/thin3d.h"
 #include "Common/Audio/AudioBackend.h"
 #include "Core/CmdLine.h"
 #include "Core/EmuThread.h"
@@ -67,6 +74,7 @@ SDLJoystick *joystick = NULL;
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/HLE/sceUsbMic.h"
+#include "UI/AudioCommon.h"
 #include "SDLGLGraphicsContext.h"
 #include "SDLUtil.h"
 
@@ -84,6 +92,7 @@ SDLJoystick *joystick = NULL;
 #endif
 
 #if PPSSPP_PLATFORM(SWITCH)
+#include <sys/iosupport.h>  // devoptab_list
 #define LIBNX_SWKBD_LIMIT 500 // enforced by HOS
 extern u32 __nx_applet_type; // Not exposed through a header?
 #endif
@@ -100,6 +109,9 @@ static bool g_RestartRequested = false;
 
 static int g_DesktopWidth = 0;
 static int g_DesktopHeight = 0;
+// Set when starting in fullscreen: the size to give the window for when it leaves fullscreen.
+static int g_pendingWindowedWidth = 0;
+static int g_pendingWindowedHeight = 0;
 static float g_DesktopDPI = 1.0f;
 static float g_ForcedDPI = 0.0f; // if this is 0.0f, use g_DesktopDPI
 static float g_RefreshRate = 60.f;
@@ -128,7 +140,8 @@ struct WindowState {
 static WindowState g_windowState;
 
 #if !PPSSPP_PLATFORM(MAC)
-static int g_batteryPercent = 0;
+// -1 until polled, or without a battery.
+static int g_batteryPercent = -1;
 #endif
 
 #if PPSSPP_PLATFORM(MAC)
@@ -742,8 +755,8 @@ AudioBackend *System_CreateAudioBackend() {
 static void InitializeFilters(std::vector<std::string> &filters, BrowseFileType type) {
 	switch (type) {
 	case BrowseFileType::BOOTABLE:
-		filters.push_back("All supported file types (*.iso *.cso *.chd *.pbp *.elf *.prx *.zip *.ppdmp)");
-		filters.push_back("*.pbp *.elf *.iso *.cso *.chd *.prx *.zip *.ppdmp");
+		filters.push_back("All supported file types (*.iso *.cso *.chd *.pbp *.elf *.prx *.zip *.ppdmp *.cue *.ccd *.mds *.mdf *.bin *.img)");
+		filters.push_back("*.pbp *.elf *.iso *.cso *.chd *.prx *.zip *.ppdmp *.cue *.ccd *.mds *.mdf *.bin *.img");
 		break;
 	case BrowseFileType::SAVE_STATE:
 		filters.push_back("Save state files (*.ppst)");
@@ -879,7 +892,7 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 		DarwinFileSystemServices::presentDirectoryPanel(callback, /* allowFiles = */ false, /* allowDirectories = */ true);
 		return true;
 	}
-#else
+#elif !PPSSPP_PLATFORM(SWITCH)
 	case SystemRequestType::BROWSE_FOR_IMAGE:
 	{
 		// TODO: Add non-blocking support.
@@ -1116,6 +1129,19 @@ void System_LaunchUrl(LaunchUrlType urlType, std::string_view url) {
 
 std::string System_GetProperty(SystemProperty prop) {
 	switch (prop) {
+#if PPSSPP_PLATFORM(MAC)
+	case SYSPROP_DEVICE_MODEL:
+		return "Mac";
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+	case SYSPROP_SYSTEMBUILD: {
+		struct utsname name;
+		if (uname(&name) != 0) {
+			return "";
+		}
+		return std::string(name.sysname) + " " + name.release;
+	}
+#endif
 	case SYSPROP_NAME:
 #ifdef _WIN32
 		return "SDL:Windows";
@@ -1341,6 +1367,8 @@ case SYSPROP_HAS_FOLDER_BROWSER:
 case SYSPROP_HAS_FILE_BROWSER:
 #if PPSSPP_PLATFORM(MAC)
 		return true;
+#elif PPSSPP_PLATFORM(SWITCH)
+		return false;
 #else
 		return pfd::settings::available();
 #endif
@@ -1437,7 +1465,96 @@ void UpdateCursor() {
 	SDL_SetCursor(g_builtinCursors[(int)curCursor]);
 }
 
+// --game-window: a second window showing just the game. For now it's only a way to test multiple outputs on
+// the desktop, standing in for a TV over AirPlay. Later, real multi-window support (like ImGui's multi-viewports)
+// will take this over.
+static SDL_Window *g_gameWindow = nullptr;
+static int g_gameOutputId = 0;
+
+static void CreateGameWindow() {
+	Draw::SwapchainDesc desc{};
+	desc.tag = "GameWindow";
+	const GPUBackend backend = (GPUBackend)g_Config.iGPUBackend;
+	if (backend == GPUBackend::VULKAN) {
+		g_gameWindow = SDL_CreateWindow("PPSSPP game", 960, 544, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+		WindowDesc windowDesc{};
+		std::string error;
+		if (g_gameWindow && !DetermineVulkanWindowSystem(g_gameWindow, &windowDesc, &error)) {
+			fprintf(stderr, "Can't use the game window: %s\n", error.c_str());
+			SDL_DestroyWindow(g_gameWindow);
+			g_gameWindow = nullptr;
+			return;
+		}
+		desc.winsys = windowDesc.winsys;
+		desc.data1 = windowDesc.data1;
+		desc.data2 = windowDesc.data2;
+#if PPSSPP_PLATFORM(MAC)
+	} else if (backend == GPUBackend::METAL) {
+		g_gameWindow = SDL_CreateWindow("PPSSPP game", 960, 544, SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+		if (g_gameWindow) {
+			desc.winsys = WINDOWSYSTEM_METAL_EXT;
+			desc.data1 = SDL_Metal_GetLayer(SDL_Metal_CreateView(g_gameWindow));
+		}
+#endif
+	} else {
+		// TODO: Windows (D3D11) and OpenGL.
+		fprintf(stderr, "--game-window needs Vulkan, or Metal on Mac\n");
+		return;
+	}
+	if (!g_gameWindow) {
+		fprintf(stderr, "Error creating the game window: %s\n", SDL_GetError());
+		return;
+	}
+	SDL_GetWindowSizeInPixels(g_gameWindow, &desc.width, &desc.height);
+	g_gameOutputId = Native_AddOutput(OutputRole::Game, desc);
+}
+
+// Returns true if the event was for the game window, and has been handled. Keys still go to the emulator.
+static bool ProcessGameWindowEvent(const SDL_Event &event) {
+	if (!g_gameWindow || SDL_GetWindowFromEvent(&event) != g_gameWindow) {
+		return false;
+	}
+	switch (event.type) {
+	case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+		Native_ResizeOutput(g_gameOutputId, event.window.data1, event.window.data2);
+		return true;
+	case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+		// The layer has to outlive the swapchain, so the window stays until we quit.
+		Native_RemoveOutput(g_gameOutputId);
+		SDL_HideWindow(g_gameWindow);
+		return true;
+	case SDL_EVENT_KEY_DOWN:
+	case SDL_EVENT_KEY_UP:
+	case SDL_EVENT_TEXT_INPUT:
+		return false;
+	default:
+		// Window events, and the mouse, which the UI in the main window would get the coordinates wrong for.
+		return true;
+	}
+}
+
 static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputStateTracker *inputTracker) {
+	if (ProcessGameWindowEvent(event)) {
+		return;
+	}
+#if PPSSPP_PLATFORM(MAC)
+	// The file panel sheet doesn't stop SDL from delivering input to the window under it.
+	// Releases still go through, so nothing gets stuck down.
+	if (DarwinIsPanelOpen()) {
+		switch (event.type) {
+		case SDL_EVENT_KEY_DOWN:
+		case SDL_EVENT_TEXT_INPUT:
+		case SDL_EVENT_FINGER_DOWN:
+		case SDL_EVENT_FINGER_MOTION:
+		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+		case SDL_EVENT_MOUSE_MOTION:
+		case SDL_EVENT_MOUSE_WHEEL:
+			return;
+		default:
+			break;
+		}
+	}
+#endif
 	// SDL input uses window coordinates; convert to pixels before applying the UI scale.
 	float inputPixelDensity = SDL_GetWindowPixelDensity(window);
 	if (inputPixelDensity <= 0.0f) {
@@ -1446,6 +1563,13 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 	switch (event.type) {
 	case SDL_EVENT_QUIT:
 		g_QuitRequested = 1;
+		break;
+
+	case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+		// SDL only sends a quit when the last window closes, and --game-window's may still be open.
+		if (SDL_GetWindowFromEvent(&event) == window) {
+			g_QuitRequested = 1;
+		}
 		break;
 
 	#if !defined(MOBILE_DEVICE)
@@ -1494,6 +1618,14 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			});
 			break;
 		}
+	case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+		if (g_pendingWindowedWidth > 0) {
+			// SDL ignores a size set while fullscreen, so this waits until now.
+			SDL_SetWindowSize(window, g_pendingWindowedWidth, g_pendingWindowedHeight);
+			g_pendingWindowedWidth = 0;
+			g_pendingWindowedHeight = 0;
+		}
+		break;
 	case SDL_EVENT_WINDOW_MOVED:
 		{
 			Uint64 window_flags = SDL_GetWindowFlags(window);
@@ -1507,6 +1639,7 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 
 	case SDL_EVENT_WINDOW_FOCUS_LOST:
 		{
+			Audio_SetWindowFocused(false);
 			if (g_Config.bPauseOnLostFocus && GetUIState() == UISTATE_INGAME) {
 				Core_Break(BreakReason::UIFocus, 0);
 			}
@@ -1515,6 +1648,7 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 
 	case SDL_EVENT_WINDOW_FOCUS_GAINED:
 		{
+			Audio_SetWindowFocused(true);
 			if (Core_BreakReason() == BreakReason::UIFocus) {
 				Core_Resume();
 			}
@@ -1561,16 +1695,9 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			// Convenience subset of what "Enable standard shortcut keys" does on Windows.
 			if (g_Config.bSystemControls) {
 				bool ctrl = bool(event.key.mod & SDL_KMOD_CTRL);
-				if (ctrl && (k == SDLK_W))
-				{
-					if (Core_IsStepping())
-						Core_Resume();
-					Core_Stop();
-					System_PostUIMessage(UIMessage::REQUEST_GAME_STOP);
-					// NOTE: Unlike Windows version, this
-					// does not need Core_WaitInactive();
-					// since SDL does not have a separate
-					// UI thread.
+				if (ctrl && (k == SDLK_W)) {
+					// Like on Windows: the UI asks first, with the same popup as the pause screen's Exit.
+					System_PostUIMessage(UIMessage::REQUEST_GAME_STOP, "confirm");
 				}
 
 				/*
@@ -1724,14 +1851,23 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			KeyInput key{};
 			key.deviceId = DEVICE_ID_MOUSE;
 			key.flags = KeyInputFlags::DOWN;
-			float wheelY = event.wheel.y;
-			if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
-				wheelY = -wheelY;
-			}
+			// SDL has already applied the OS's natural scrolling setting (direction just says whether
+			// it did), so don't undo it.
+			const float wheelY = event.wheel.y;
 			if (wheelY != 0.0f) {
-				const float scale = 30.0f;
+				// wheel.y is in notches.
+				float scale = (float)WHEEL_DELTA_PER_NOTCH;
+#if PPSSPP_PLATFORM(MAC)
+				// A trackpad reports how far the fingers moved, which SDL scales into rough notches
+				// that scroll about twice as far as they should. There's no telling a trackpad from
+				// a wheel here, so a mouse wheel gets the same.
+				scale *= 0.5f;
+#endif
 				key.keyCode = wheelY > 0 ? NKCODE_EXT_MOUSEWHEEL_UP : NKCODE_EXT_MOUSEWHEEL_DOWN;
 				key.flags |= KeyInputFlags::HAS_WHEEL_DELTA;
+				if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+					key.flags |= KeyInputFlags::WHEEL_FLIPPED;
+				}
 				int wheelDelta = (int)(fabsf(wheelY) * scale);
 				key.flags = (KeyInputFlags)((u32)key.flags | (wheelDelta << 16));
 				NativeKey(key);
@@ -1931,7 +2067,13 @@ int main(int argc, char *argv[]) {
 
 #ifdef HAVE_LIBNX
 	socketInitializeDefault();
-	nxlinkStdio();
+	if (nxlinkStdio() < 0) {
+		// No nxlink host to log to. svcOutputDebugString reaches a debugger, and emulators
+		// (Ryujinx) put it in their own log.
+		consoleDebugInit(debugDevice_SVC);
+		devoptab_list[STD_OUT] = devoptab_list[STD_ERR];
+		setvbuf(stdout, nullptr, _IOLBF, 0);
+	}
 #else // HAVE_LIBNX
 	// Ignore sigpipe.
 	if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
@@ -2119,6 +2261,8 @@ int main(int argc, char *argv[]) {
 	const char *external_dir = "/tmp";
 #endif
 
+	SDLJoystick::RemapLegacyAxisMappings();
+
 	// After NativeInit, code should no longer look at cmdLineOptions, they should have been translated
 	// into g_Config settings. This is because NativeInit may modify g_Config settings based on the command line options.
 	NativeInit(argc, (const char **)argv, cmdLineOptions, path, external_dir, nullptr);
@@ -2273,6 +2417,32 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
+#if !defined(MOBILE_DEVICE) && !defined(USING_FBDEV)
+	// Starting in fullscreen, the window was created at the desktop's size, which is also what it goes
+	// back to when leaving fullscreen (#11991), so it gets a window's size when it does. (Creating it at that
+	// size instead briefly shows a window that some desktops leave a stale frame of.)
+	if (g_Config.bFullScreen && (g_DesktopWidth >= 480 * 2 || g_DesktopHeight >= 272 * 2)) {
+		int windowedW = 480 * 2 * set_scale;
+		int windowedH = 272 * 2 * set_scale;
+		if (!landscape) {
+			std::swap(windowedW, windowedH);
+		}
+		// A saved size covering the whole desktop most likely came from leaving fullscreen before this fix.
+		if (g_Config.iWindowWidth > 0 && g_Config.iWindowHeight > 0 && (g_Config.iWindowWidth < g_DesktopWidth || g_Config.iWindowHeight < g_DesktopHeight)) {
+			windowedW = g_Config.iWindowWidth;
+			windowedH = g_Config.iWindowHeight;
+		}
+		if (set_xres > 0) {
+			windowedW = set_xres;
+		}
+		if (set_yres > 0) {
+			windowedH = set_yres;
+		}
+		g_pendingWindowedWidth = windowedW;
+		g_pendingWindowedHeight = windowedH;
+	}
+#endif
+
 	// At this point, we have a window that we can show finally.
 	SDL_ShowWindow(window);
 	if (x != SDL_WINDOWPOS_UNDEFINED && y != SDL_WINDOWPOS_UNDEFINED) {
@@ -2288,6 +2458,10 @@ int main(int argc, char *argv[]) {
 	Native_UpdateScreenScale(initialPixelWidth, initialPixelHeight, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
 
 	SDL_SetWindowTitle(window, (app_name_nice + " " + PPSSPP_GIT_VERSION).c_str());
+
+	if (cmdLineOptions.gameWindow.value_or(false)) {
+		CreateGameWindow();
+	}
 
 	char iconPath[PATH_MAX];
 #if defined(ASSETS_DIR)
@@ -2369,10 +2543,8 @@ int main(int argc, char *argv[]) {
 		}
 	});
 
+	// Always polled: the status overlay shows it, and so does the HOME screen.
 	auto kick_battery_poll_thread = [&last_battery_poll, &battery_poll_thread_sema] {
-		if (!(g_Config.iShowStatusFlags & (int)ShowStatusFlags::BATTERY_PERCENT)) {
-			return;
-		}
 		double now = time_now_d();
 		if (now - last_battery_poll >= 5.0) {
 			last_battery_poll = now;

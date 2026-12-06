@@ -24,6 +24,7 @@ bool focusForced;
 static bool scrollFocusedIntoView;
 
 static std::function<void(UISound)> soundCallback;
+static std::function<void(View *)> disabledActivationCallback;
 
 // Repeat key handling below.
 // TODO: Figure out where this should really live.
@@ -149,17 +150,20 @@ bool IsFocusMovementEnabled() {
 
 void LayoutViewHierarchy(const UIContext &dc, const UI::Margins &rootMargins, ViewGroup *root, ViewLayoutMode layoutMode, bool immersiveMode) {
 	Bounds rootBounds = dc.GetLayoutBounds(layoutMode, immersiveMode);
-
-	MeasureSpec horiz(EXACTLY, rootBounds.w - (rootMargins.left + rootMargins.right));
-	MeasureSpec vert(EXACTLY, rootBounds.h - (rootMargins.top + rootMargins.bottom));
-
-	// Two phases - measure contents, layout.
-	root->Measure(dc, horiz, vert);
-	// Root has a specified size. Set it, then let root layout all its children.
 	rootBounds.x += rootMargins.left;
 	rootBounds.y += rootMargins.top;
 	rootBounds.w -= rootMargins.left + rootMargins.right;
 	rootBounds.h -= rootMargins.top + rootMargins.bottom;
+	LayoutViewHierarchy(dc, rootBounds, root);
+}
+
+void LayoutViewHierarchy(const UIContext &dc, const Bounds &rootBounds, ViewGroup *root) {
+	MeasureSpec horiz(EXACTLY, rootBounds.w);
+	MeasureSpec vert(EXACTLY, rootBounds.h);
+
+	// Two phases - measure contents, layout.
+	root->Measure(dc, horiz, vert);
+	// Root has a specified size. Set it, then let root layout all its children.
 	root->SetBounds(rootBounds);
 	root->Layout();
 }
@@ -224,6 +228,16 @@ static void MoveFocus(ViewGroup *root, FocusMove direction) {
 
 void SetSoundCallback(std::function<void(UISound)> func) {
 	soundCallback = func;
+}
+
+void SetDisabledActivationCallback(std::function<void(View *)> func) {
+	disabledActivationCallback = func;
+}
+
+void NotifyDisabledActivation(View *view) {
+	if (disabledActivationCallback) {
+		disabledActivationCallback(view);
+	}
 }
 
 void PlayUISound(UISound sound) {
@@ -457,13 +471,13 @@ static void ProcessHeldKeys(ViewGroup *root) {
 }
 
 DialogResult UpdateViewHierarchy(ViewGroup *root, bool canEnableFocusMovement) {
-	ProcessHeldKeys(root);
 	frameCount++;
 
 	if (!root) {
 		ERROR_LOG(Log::UI, "Tried to update a view hierarchy from a zero pointer root");
 		return DR_NONE;
 	}
+	ProcessHeldKeys(root);
 
 	std::vector<FocusMove> moves;
 	{

@@ -172,6 +172,7 @@ bool DirectoryFileHandle::Open(const Path &basePath, std::string &fileName, File
 	}
 	// else we try fopen first (in case we're lucky) before simulating case insensitivity
 
+	append_ = (access & FILEACCESS_APPEND) != 0;
 	Path fullName = GetLocalPath(basePath, fileName);
 
 	// On the PSP, truncating doesn't lose data.  If you seek later, you'll recover it.
@@ -282,14 +283,20 @@ bool DirectoryFileHandle::Open(const Path &basePath, std::string &fileName, File
 			inGameDir_ = true;
 		}
 		hFile = fd;
-		if (fd != -1) {
+		// Content URI opens fail with any negative StorageError, not just -1.
+		if (fd >= 0) {
 			// Success
 			return true;
 		} else {
-			ERROR_LOG(Log::FileSystem, "File::OpenFD returned an error");
-			// TODO: Need better error codes from OpenFD so we can distinguish
-			// disk full. Just set not found for now.
-			error = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
+			ERROR_LOG(Log::FileSystem, "File::OpenFD returned an error: %s", strerror(errno));
+			// OpenFD sets errno, like the native path below.
+			if (errno == ENOSPC) {
+				auto err = GetI18NCategory(I18NCat::ERRORS);
+				g_OSD.Show(OSDType::MESSAGE_ERROR, err->T("Disk full while writing data"), 0.0f, "diskfull");
+				error = SCE_KERNEL_ERROR_ERRNO_NO_PERM;
+			} else {
+				error = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
+			}
 			return false;
 		}
 	}
@@ -413,6 +420,12 @@ size_t DirectoryFileHandle::Write(const u8* pointer, s64 size)
 	size_t bytesWritten = 0;
 	bool diskFull = false;
 
+#if defined(_WIN32) || defined(HAVE_LIBRETRO_VFS)
+	// No O_APPEND here, so every write goes to the end by hand (io/file/file).
+	if (append_) {
+		Seek(0, FILEMOVE_END);
+	}
+#endif
 #ifdef HAVE_LIBRETRO_VFS
 	bytesWritten = fwrite(pointer, 1, size, hFile);
 #elif defined(_WIN32)
@@ -458,14 +471,14 @@ size_t DirectoryFileHandle::Write(const u8* pointer, s64 size)
 	return bytesWritten;
 }
 
-size_t DirectoryFileHandle::Seek(s32 position, FileMove type)
+size_t DirectoryFileHandle::Seek(s64 position, FileMove type)
 {
 	if (needsTrunc_ != -1) {
 		// If the file is "currently truncated" move to the end based on that position.
 		// The actual, underlying file hasn't been truncated (yet.)
 		if (type == FILEMOVE_END) {
 			type = FILEMOVE_BEGIN;
-			position = (s32)(needsTrunc_ + position);
+			position = needsTrunc_ + position;
 		}
 	}
 
@@ -490,7 +503,7 @@ size_t DirectoryFileHandle::Seek(s32 position, FileMove type)
 	distance.QuadPart = position;
 	LARGE_INTEGER cursor{};
 	if (!SetFilePointerEx(hFile, distance, &cursor, moveMethod)) {
-		ERROR_LOG(Log::IO, "DirectoryFileHandle::Seek(%d, %d) failed", position, (int)type);
+		ERROR_LOG(Log::IO, "DirectoryFileHandle::Seek(%lld, %d) failed", (long long)position, (int)type);
 	}
 	result = (size_t)cursor.QuadPart;
 #else
@@ -513,7 +526,7 @@ void DirectoryFileHandle::Close() {
 			ERROR_LOG(Log::FileSystem, "Failed to truncate file to %d bytes", (int)needsTrunc_);
 		}
 #elif defined(_WIN32)
-		Seek((s32)needsTrunc_, FILEMOVE_BEGIN);
+		Seek(needsTrunc_, FILEMOVE_BEGIN);
 		if (SetEndOfFile(hFile) == 0) {
 			ERROR_LOG(Log::FileSystem, "Failed to truncate file to %d bytes", (int)needsTrunc_);
 		}
@@ -599,6 +612,24 @@ int DirectoryFileSystem::RenameFile(const std::string &from, const std::string &
 	if (dirname_end != from.npos)
 		fullTo = from.substr(0, dirname_end + 1) + fullTo;
 
+	return MoveFileToPath(from, fullTo);
+}
+
+// Content URIs can move a file to another directory or rename it, but not both in one go.
+static bool MoveLocalFile(const Path &from, const Path &to) {
+	if (from.Type() == PathType::CONTENT_URI && from.NavigateUp() != to.NavigateUp()) {
+		const Path moved = to.NavigateUp() / from.GetFilename();
+		if (!File::MoveIfFast(from, moved)) {
+			return false;
+		}
+		return moved == to || File::Rename(moved, to);
+	}
+	return File::Rename(from, to);
+}
+
+int DirectoryFileSystem::MoveFileToPath(const std::string &from, const std::string &to) {
+	std::string fullTo = to;
+
 	// At this point, we should check if the paths match and give an already exists error.
 	if (from == fullTo)
 		return ReplayApplyDisk(ReplayAction::FILE_RENAME, SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS, CoreTiming::GetGlobalTimeUs());
@@ -613,7 +644,7 @@ int DirectoryFileSystem::RenameFile(const std::string &from, const std::string &
 
 	Path fullToPath = GetLocalPath(fullTo);
 
-	bool retValue = File::Rename(fullFrom, fullToPath);
+	bool retValue = MoveLocalFile(fullFrom, fullToPath);
 
 	if (flags & FileSystemFlags::CASE_SENSITIVE) {
 		if (!retValue) {
@@ -623,7 +654,7 @@ int DirectoryFileSystem::RenameFile(const std::string &from, const std::string &
 				return ReplayApplyDisk(ReplayAction::FILE_RENAME, -1, CoreTiming::GetGlobalTimeUs());
 			fullFrom = GetLocalPath(fullFromPath);
 
-			retValue = File::Rename(fullFrom, fullToPath);
+			retValue = MoveLocalFile(fullFrom, fullToPath);
 		}
 	}
 
@@ -638,7 +669,8 @@ bool DirectoryFileSystem::RemoveFile(const std::string &filename) {
 	ResolveShortNames(resolved);
 	Path localPath = GetLocalPath(resolved);
 
-	bool retValue = File::Delete(localPath);
+	// Quiet when a miss only means the case is off.
+	bool retValue = File::Delete(localPath, (bool)(flags & FileSystemFlags::CASE_SENSITIVE));
 
 	if (flags & FileSystemFlags::CASE_SENSITIVE) {
 		if (!retValue) {
@@ -813,7 +845,7 @@ size_t DirectoryFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size, i
 	}
 }
 
-size_t DirectoryFileSystem::SeekFile(u32 handle, s32 position, FileMove type) {
+size_t DirectoryFileSystem::SeekFile(u32 handle, s64 position, FileMove type) {
 	EntryMap::iterator iter = entries.find(handle);
 	if (iter != entries.end()) {
 		return iter->second.hFile.Seek(position,type);
@@ -1136,6 +1168,9 @@ void DirectoryFileSystem::DoState(PointerWrap &p) {
 			}
 			if (s >= 2) {
 				Do(p, entry.hFile.needsTrunc_);
+			} else {
+				// Open() set it up for a file opened with TRUNCATE, which was truncated long before the save.
+				entry.hFile.needsTrunc_ = -1;
 			}
 			// Let's hope that things don't go that badly with the file mysteriously auto-closed.
 			// Better than not loading the save state at all, hopefully.
@@ -1310,7 +1345,7 @@ size_t VFSFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size, int &us
 	return 0;
 }
 
-size_t VFSFileSystem::SeekFile(u32 handle, s32 position, FileMove type) {
+size_t VFSFileSystem::SeekFile(u32 handle, s64 position, FileMove type) {
 	EntryMap::iterator iter = entries.find(handle);
 	if (iter != entries.end()) {
 		s64 newPos = 0;

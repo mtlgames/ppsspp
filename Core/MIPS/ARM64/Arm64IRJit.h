@@ -34,15 +34,16 @@ namespace MIPSComp {
 
 class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend {
 public:
-	Arm64JitBackend(JitOptions &jo, IRBlockCache &blocks);
+	Arm64JitBackend(JitOptions &jo);
 	~Arm64JitBackend();
 
 	bool DescribeCodePtr(const u8 *ptr, std::string &name) const override;
 
 	void GenerateFixedCode(MIPSState *mipsState) override;
-	bool CompileBlock(IRBlockCache *irBlockCache, int block_num) override;
+	bool CompileBlock(int block_num, u32 startPC, const IRInst *instructions, int count) override;
 	void ClearAllBlocks() override;
-	void InvalidateBlock(IRBlockCache *irBlockCache, int block_num) override;
+	void InvalidateBlock(int block_num) override;
+	void FlushPendingIcache() override;
 
 	void UpdateFCR31(MIPSState *mipsState) override;
 
@@ -67,6 +68,8 @@ private:
 
 	void SaveStaticRegisters();
 	void LoadStaticRegisters();
+	// Calls the multi-dot routine for terms terms, keeping the guest state in the registers it clobbers.
+	void CallVfpuMultiDot(int terms);
 
 	// Note: destroys SCRATCH1.
 	void FlushAll();
@@ -115,6 +118,7 @@ private:
 	void CompIR_VecPack(IRInst inst) override;
 	void CompIR_VecStore(IRInst inst) override;
 	void CompIR_ValidateAddress(IRInst inst) override;
+	void CompIR_KernelLoadStore(IRInst inst) override;
 
 	struct LoadStoreArg {
 		Arm64Gen::ARM64Reg base = Arm64Gen::INVALID_REG;
@@ -132,6 +136,14 @@ private:
 	JitOptions &jo;
 	Arm64IRRegCache regs_;
 	Arm64Gen::ARM64FloatEmitter fp_;
+
+	// Code written since the last FlushPendingIcache(): the block, and the exits linked to and from it.
+	// Each flush ends with barriers, which cost more than the cache lines themselves.
+	void AddPendingIcacheFlush(const u8 *start, const u8 *end);
+	static constexpr int MAX_PENDING_ICACHE_FLUSHES = 16;
+	const u8 *pendingFlushStarts_[MAX_PENDING_ICACHE_FLUSHES]{};
+	const u8 *pendingFlushEnds_[MAX_PENDING_ICACHE_FLUSHES]{};
+	int numPendingFlushes_ = 0;
 
 	const u8 *outerLoop_ = nullptr;
 	const u8 *outerLoopPCInSCRATCH1_ = nullptr;
@@ -153,6 +165,9 @@ private:
 	const u8 *vfpuDot_ = nullptr;
 	// See GenerateArm64VfpuMultiDot(), by the number of terms.
 	const u8 *vfpuMultiDot_[5]{};
+	// LoadKernel8 to StoreKernel32 on a hardware register: address in SCRATCH1, a store's value in
+	// SCRATCH2, a load's result back in SCRATCH1. Every other register is kept.
+	const u8 *kernelLoadStore_[8]{};
 
 	// Note: mutable state used at runtime.
 	const u8 *currentRoundingFunc_ = nullptr;
@@ -172,7 +187,7 @@ private:
 class Arm64IRJit : public IRNativeJit {
 public:
 	Arm64IRJit(MIPSState *mipsState)
-		: IRNativeJit(mipsState), arm64Backend_(jo, blocks_) {
+		: IRNativeJit(mipsState), arm64Backend_(jo) {
 		Init(arm64Backend_);
 	}
 

@@ -1,13 +1,12 @@
 # PPSSPP QA fork
 
-Upstream PPSSPP plus one headless flag, for scripted test runs driven over the WebSocket debugger (by a harness such
-as the translate-retro-game skill's `psp.py`). Upstream behaviour is unchanged unless the flag is used.
+Upstream PPSSPP with no code changes: this fork only publishes Windows builds of `PPSSPPHeadless` (upstream ships
+none) for scripted test runs driven over the WebSocket debugger, by a harness such as the translate-retro-game skill's
+`psp.py`.
 
-## Headless flag
-
-| Flag | Effect |
-|---|---|
-| `--ppge` | Draw PPGe, the PSP system dialogs (save/load prompts, messages), so screenshots show their text. Stock headless skips PPGe's atlas and draws the boxes only. Needs `assets/` (with `ppge_atlas.zim`, `ppge_atlas.meta`, `flash0/`) beside the exe or up to 5 folders above it. |
+The `--ppge` flag of qa-1 is gone: since upstream b719c7e ("PPGe: Load the atlas in headless too") headless draws the
+PSP system dialogs (save/load prompts, messages) by itself. Their text needs `assets/` (with `ppge_atlas.zim`,
+`ppge_atlas.meta`, `flash0/`) beside the exe or up to 5 folders above it.
 
 Upstream already gives a scripted run what it needs: `PPSSPPHeadless --debugger=PORT --memstick=DIR GAME.iso` opens
 no window, stops at the entry point, and the client drives it with `cpu.runUntilTime` (run to an emulated time and

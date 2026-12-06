@@ -57,6 +57,11 @@ InstallZipScreen::InstallZipScreen(const Path &zipPath) : UITwoPaneBaseDialogScr
 			ZipClose(zipFile);
 		}
 	}
+
+	if (zipFileInfo_.contents == ZipFileContents::SAVE_DATA) {
+		// The existing save may have changed since the cache last looked at it (the game wrote it, say).
+		g_gameInfoCache->PurgeType(IdentifiedFileType::PSP_SAVEDATA_DIRECTORY);
+	}
 }
 
 std::string_view InstallZipScreen::GetTitle() const {
@@ -67,28 +72,25 @@ std::string_view InstallZipScreen::GetTitle() const {
 	return iz->T("ZIP file");
 }
 
-void InstallZipScreen::CreateSettingsViews(UI::ViewGroup *parent) {
+void InstallZipScreen::CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) {
 	using namespace UI;
 
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	auto iz = GetI18NCategory(I18NCat::INSTALLZIP);
 	auto er = GetI18NCategory(I18NCat::ERRORS);
 	auto ga = GetI18NCategory(I18NCat::GAME);
+	auto sa = GetI18NCategory(I18NCat::SAVEDATA);
 
 	std::string shortFilename = zipPath_.GetFilename();
 
 	bool showDeleteCheckbox = false;
-	returnToHomebrew_ = false;
-	installChoice_ = nullptr;
-	playChoice_ = nullptr;
-	doneView_ = nullptr;
-	existingSaveView_ = nullptr;
 
 	std::vector<Path> destOptions;
 
 	switch (zipFileInfo_.contents) {
 	case ZipFileContents::ISO_FILE:
 	case ZipFileContents::PSP_GAME_DIR:
+	case ZipFileContents::PSX_DISC:
 		installChoice_ = parent->Add(new Choice(iz->T("Install"), ImageID("I_FOLDER_UPLOAD")));
 		installChoice_->OnClick.Handle(this, &InstallZipScreen::OnInstall);
 
@@ -102,10 +104,14 @@ void InstallZipScreen::CreateSettingsViews(UI::ViewGroup *parent) {
 		showDeleteCheckbox = true;
 		break;
 	case ZipFileContents::TEXTURE_PACK:
-	case ZipFileContents::SAVE_DATA:
-	case ZipFileContents::SAVE_STATES:
 	case ZipFileContents::PRX_PLUGIN:
 		installChoice_ = parent->Add(new Choice(iz->T("Install"), ImageID("I_FOLDER_UPLOAD")));
+		installChoice_->OnClick.Handle(this, &InstallZipScreen::OnInstall);
+		showDeleteCheckbox = true;
+		break;
+	case ZipFileContents::SAVE_DATA:
+	case ZipFileContents::SAVE_STATES:
+		installChoice_ = parent->Add(new Choice(sa->T("Import"), ImageID("I_FOLDER_UPLOAD")));
 		installChoice_->OnClick.Handle(this, &InstallZipScreen::OnInstall);
 		showDeleteCheckbox = true;
 		break;
@@ -144,12 +150,6 @@ void InstallZipScreen::CreateContentViews(UI::ViewGroup *parent) {
 
 	std::string shortFilename = zipPath_.GetFilename();
 
-	returnToHomebrew_ = false;
-	installChoice_ = nullptr;
-	playChoice_ = nullptr;
-	doneView_ = nullptr;
-	existingSaveView_ = nullptr;
-	overwriteWarning_ = nullptr;
 	destFolders_.clear();
 
 	std::vector<Path> destOptions;
@@ -157,6 +157,7 @@ void InstallZipScreen::CreateContentViews(UI::ViewGroup *parent) {
 	switch (zipFileInfo_.contents) {
 	case ZipFileContents::ISO_FILE:
 	case ZipFileContents::PSP_GAME_DIR:
+	case ZipFileContents::PSX_DISC:
 	{
 		std::string_view question = iz->T("Install game from ZIP file?");
 
@@ -166,7 +167,7 @@ void InstallZipScreen::CreateContentViews(UI::ViewGroup *parent) {
 			leftColumn->Add(new TextView(zipFileInfo_.contentName));
 		}
 
-		if (zipFileInfo_.contents == ZipFileContents::ISO_FILE) {
+		if (zipFileInfo_.contents == ZipFileContents::ISO_FILE || zipFileInfo_.contents == ZipFileContents::PSX_DISC) {
 			const bool isInDownloads = File::IsProbablyInDownloadsFolder(zipPath_);
 			Path parent;
 			if (!isInDownloads && zipPath_.CanNavigateUp()) {
@@ -320,8 +321,13 @@ void InstallZipScreen::CreateContentViews(UI::ViewGroup *parent) {
 }
 
 void InstallZipScreen::BeforeCreateViews() {
-	File::FileInfo fileInfo;
-	File::GetFileInfo(zipPath_, &fileInfo);
+	// The two panes are created in a different order depending on orientation, so neither can reset the other's views.
+	returnToHomebrew_ = false;
+	installChoice_ = nullptr;
+	playChoice_ = nullptr;
+	doneView_ = nullptr;
+	existingSaveView_ = nullptr;
+	overwriteWarning_ = nullptr;
 }
 
 bool InstallZipScreen::key(const KeyInput &key) {
@@ -330,6 +336,14 @@ bool InstallZipScreen::key(const KeyInput &key) {
 		return UIDialogScreen::key(key);
 	}
 	return false;
+}
+
+// The top bar's back button comes this way too, not through key().
+void InstallZipScreen::TriggerFinish(DialogResult result) {
+	if (g_GameManager.GetState() != GameManagerState::IDLE) {
+		return;
+	}
+	UITwoPaneBaseDialogScreen::TriggerFinish(result);
 }
 
 void InstallZipScreen::OnInstall(UI::EventParams &params) {
@@ -363,21 +377,21 @@ void InstallZipScreen::update() {
 	auto iz = GetI18NCategory(I18NCat::INSTALLZIP);
 
 	using namespace UI;
-	if (g_GameManager.GetState() != GameManagerState::IDLE) {
-		if (backChoice_) {
-			backChoice_->SetEnabled(false);
-		}
-	} else {
-		if (backChoice_) {
-			backChoice_->SetEnabled(true);
-		}
+	if (g_GameManager.GetState() == GameManagerState::IDLE) {
 		std::string err = g_GameManager.GetInstallError();
 		if (!err.empty()) {
 			if (doneView_) {
-				doneView_->SetLevelAndText(NoticeLevel::ERROR, iz->T(err));
+				doneView_->SetLevelAndText(NoticeLevel::ERROR, err);
 				doneView_->SetVisibility(Visibility::V_VISIBLE);
 			}
 		} else if (installStarted_) {
+			if (!installRefreshed_) {
+				installRefreshed_ = true;
+				if (zipFileInfo_.contents == ZipFileContents::SAVE_DATA) {
+					// So the existing data shows what was just imported, and so does the savedata manager.
+					g_gameInfoCache->PurgeType(IdentifiedFileType::PSP_SAVEDATA_DIRECTORY);
+				}
+			}
 			if (doneView_) {
 				doneView_->SetLevelAndText(NoticeLevel::SUCCESS, iz->T("Installed!"));
 				doneView_->SetVisibility(Visibility::V_VISIBLE);

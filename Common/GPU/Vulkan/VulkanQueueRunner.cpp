@@ -5,7 +5,9 @@
 #include "Common/GPU/Vulkan/VulkanQueueRunner.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
 #include "Common/Log.h"
+#include "Common/Profiler/Profiler.h"
 #include "Common/TimeUtil.h"
+#include "Common/VR/PPSSPPVR.h"
 
 using namespace PPSSPP_VK;
 
@@ -80,10 +82,8 @@ void VulkanQueueRunner::DestroyDeviceObjects() {
 	renderPasses_.Clear();
 }
 
-bool VulkanQueueRunner::InitBackbufferFramebuffers(int width, int height, FrameDataShared &frameDataShared) {
-	VkResult res;
-	// We share the same depth buffer but have multiple color buffers, see the loop below.
-	VkImageView attachments[2] = { VK_NULL_HANDLE, depth_.view };
+VkFramebuffer VulkanQueueRunner::CreateBackbufferFramebuffer(VkImageView colorView, VkImageView depthView, int width, int height) {
+	VkImageView attachments[2] = { colorView, depthView };
 
 	VkFramebufferCreateInfo fb_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
 	fb_info.renderPass = GetCompatibleRenderPass()->Get(vulkan_, RenderPassType::BACKBUFFER, VK_SAMPLE_COUNT_1_BIT);
@@ -93,13 +93,19 @@ bool VulkanQueueRunner::InitBackbufferFramebuffers(int width, int height, FrameD
 	fb_info.height = height;
 	fb_info.layers = 1;
 
+	VkFramebuffer framebuffer = VK_NULL_HANDLE;
+	VkResult res = vkCreateFramebuffer(vulkan_->GetDevice(), &fb_info, nullptr, &framebuffer);
+	_dbg_assert_(res == VK_SUCCESS);
+	return res == VK_SUCCESS ? framebuffer : VK_NULL_HANDLE;
+}
+
+bool VulkanQueueRunner::InitBackbufferFramebuffers(int width, int height, FrameDataShared &frameDataShared) {
+	// We share the same depth buffer but have multiple color buffers.
 	framebuffers_.resize(frameDataShared.swapchainImageCount_);
 
 	for (uint32_t i = 0; i < frameDataShared.swapchainImageCount_; i++) {
-		attachments[0] = frameDataShared.swapchainImages_[i].view;
-		res = vkCreateFramebuffer(vulkan_->GetDevice(), &fb_info, nullptr, &framebuffers_[i]);
-		_dbg_assert_(res == VK_SUCCESS);
-		if (res != VK_SUCCESS) {
+		framebuffers_[i] = CreateBackbufferFramebuffer(frameDataShared.swapchainImages_[i].view, depth_.view, width, height);
+		if (framebuffers_[i] == VK_NULL_HANDLE) {
 			framebuffers_.clear();
 			return false;
 		}
@@ -109,16 +115,21 @@ bool VulkanQueueRunner::InitBackbufferFramebuffers(int width, int height, FrameD
 }
 
 bool VulkanQueueRunner::InitDepthStencilBuffer(VkCommandBuffer cmd, VulkanBarrierBatch *barriers) {
+	depth_.format = vulkan_->GetDeviceInfo().preferredDepthStencilFormat;
+	return CreateDepthStencilImage(vulkan_->GetBackbufferWidth(), vulkan_->GetBackbufferHeight(), vulkan_->GetBackbufferLayers(), &depth_.image, &depth_.alloc, &depth_.view, barriers, "BackbufferDepth");
+}
+
+bool VulkanQueueRunner::CreateDepthStencilImage(int width, int height, int layers, VkImage *image, VmaAllocation *alloc, VkImageView *view, VulkanBarrierBatch *barriers, const char *tag) {
 	const VkFormat depth_format = vulkan_->GetDeviceInfo().preferredDepthStencilFormat;
 	int aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 	VkImageCreateInfo image_info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	image_info.imageType = VK_IMAGE_TYPE_2D;
 	image_info.format = depth_format;
-	image_info.extent.width = vulkan_->GetBackbufferWidth();
-	image_info.extent.height = vulkan_->GetBackbufferHeight();
+	image_info.extent.width = width;
+	image_info.extent.height = height;
 	image_info.extent.depth = 1;
 	image_info.mipLevels = 1;
-	image_info.arrayLayers = 1;
+	image_info.arrayLayers = layers;
 	image_info.samples = VK_SAMPLE_COUNT_1_BIT;
 	image_info.queueFamilyIndexCount = 0;
 	image_info.pQueueFamilyIndices = nullptr;
@@ -126,24 +137,23 @@ bool VulkanQueueRunner::InitDepthStencilBuffer(VkCommandBuffer cmd, VulkanBarrie
 	image_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	image_info.flags = 0;
 
-	depth_.format = depth_format;
-
 	VmaAllocationCreateInfo allocCreateInfo{};
 	VmaAllocationInfo allocInfo{};
 
 	allocCreateInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
-	VkResult res = vmaCreateImage(vulkan_->Allocator(), &image_info, &allocCreateInfo, &depth_.image, &depth_.alloc, &allocInfo);
+	VkResult res = vmaCreateImage(vulkan_->Allocator(), &image_info, &allocCreateInfo, image, alloc, &allocInfo);
 	_dbg_assert_(res == VK_SUCCESS);
 	if (res != VK_SUCCESS)
 		return false;
 
-	vulkan_->SetDebugName(depth_.image, VK_OBJECT_TYPE_IMAGE, "BackbufferDepth");
+	vulkan_->SetDebugName(*image, VK_OBJECT_TYPE_IMAGE, tag);
 
-	VkImageMemoryBarrier *barrier = barriers->Add(depth_.image,
+	VkImageMemoryBarrier *barrier = barriers->Add(*image,
 		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0);
 	barrier->subresourceRange.aspectMask = aspectMask;
+	barrier->subresourceRange.layerCount = layers;
 	barrier->oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	barrier->newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 	barrier->srcAccessMask = 0;
@@ -152,7 +162,7 @@ bool VulkanQueueRunner::InitDepthStencilBuffer(VkCommandBuffer cmd, VulkanBarrie
 	_dbg_assert_(depth_format != VK_FORMAT_UNDEFINED);
 
 	VkImageViewCreateInfo depth_view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-	depth_view_info.image = depth_.image;
+	depth_view_info.image = *image;
 	depth_view_info.format = depth_format;
 	depth_view_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
 	depth_view_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -162,14 +172,14 @@ bool VulkanQueueRunner::InitDepthStencilBuffer(VkCommandBuffer cmd, VulkanBarrie
 	depth_view_info.subresourceRange.baseMipLevel = 0;
 	depth_view_info.subresourceRange.levelCount = 1;
 	depth_view_info.subresourceRange.baseArrayLayer = 0;
-	depth_view_info.subresourceRange.layerCount = 1;
-	depth_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	depth_view_info.subresourceRange.layerCount = layers;
+	depth_view_info.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 	depth_view_info.flags = 0;
 
 	VkDevice device = vulkan_->GetDevice();
 
-	res = vkCreateImageView(device, &depth_view_info, NULL, &depth_.view);
-	vulkan_->SetDebugName(depth_.view, VK_OBJECT_TYPE_IMAGE_VIEW, "depth_stencil_backbuffer");
+	res = vkCreateImageView(device, &depth_view_info, NULL, view);
+	vulkan_->SetDebugName(*view, VK_OBJECT_TYPE_IMAGE_VIEW, tag);
 	_dbg_assert_(res == VK_SUCCESS);
 	if (res != VK_SUCCESS)
 		return false;
@@ -223,6 +233,13 @@ void VulkanQueueRunner::PreprocessSteps(std::vector<VKRStep *> &steps) {
 	//  * Create copies of render target that are rendered to multiple times and textured from in sequence, and push those render passes
 	//    as early as possible in the frame (Wipeout billboards). This will require taking over more of descriptor management so we can
 	//    substitute descriptors, alternatively using texture array layers creatively.
+
+	// Before passes get merged, so it sees them as the game drew them.
+	if (IsVREnabled()) {
+		for (VKRStep *step : steps) {
+			PreprocessVulkanStepVR(step);
+		}
+	}
 
 	for (int j = 0; j < (int)steps.size(); j++) {
 		decltype(steps[j]->render) &render = steps[j]->render;
@@ -312,6 +329,8 @@ void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, Fr
 
 	for (size_t i = 0; i < steps.size(); i++) {
 		const VKRStep &step = *steps[i];
+		// A pass to a swapchain closes its label and opens another in presentCmd, if there's an image to render to.
+		bool labelOpen = emitLabels;
 		if (emitLabels) {
 			VkDebugUtilsLabelEXT labelInfo{ VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT };
 			char temp[128];
@@ -331,14 +350,20 @@ void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, Fr
 			if (!step.render.framebuffer) {
 				if (emitLabels) {
 					vkCmdEndDebugUtilsLabelEXT(cmd);
+					labelOpen = false;
 				}
-				frameData.Submit(vulkan_, FrameSubmitType::Pending, frameDataShared);
+				// The first pass to a swapchain moves us over to presentCmd.
+				if (!frameData.hasPresentCommands) {
+					frameData.Submit(vulkan_, FrameSubmitType::Pending, frameDataShared);
+				}
 
 				// If the window is minimized and we don't have a swap chain, don't bother.
-				if (frameDataShared.swapchainImageCount_ > 0) {
-					// When stepping in the GE debugger, we can end up here multiple times in a "frame".
-					// So only acquire once.
-					if (!frameData.hasAcquired) {
+				if (step.render.swapchain || frameDataShared.swapchainImageCount_ > 0) {
+					if (step.render.swapchain) {
+						perform = frameData.AcquireExtraSwapchain(vulkan_, step.render.swapchain);
+					} else if (!frameData.hasAcquired) {
+						// When stepping in the GE debugger, we can end up here multiple times in a "frame".
+						// So only acquire once.
 						frameData.AcquireNextImage(vulkan_);
 						if (frameData.hasAcquired && frameData.curSwapchainImage != (uint32_t)-1) {
 							SetBackbuffer(framebuffers_[frameData.curSwapchainImage], frameDataShared.swapchainImages_[frameData.curSwapchainImage].image);
@@ -361,6 +386,7 @@ void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, Fr
 						VkDebugUtilsLabelEXT labelInfo{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
 						labelInfo.pLabelName = "present";
 						vkCmdBeginDebugUtilsLabelEXT(cmd, &labelInfo);
+						labelOpen = true;
 					}
 				} else {
 					perform = false;
@@ -368,7 +394,7 @@ void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, Fr
 			}
 			if (perform) {
 				PerformRenderPass(step, cmd, curFrame, frameData.profile);
-			} else {
+			} else if (!step.render.swapchain) {
 				frameData.skipSwap = true;
 			}
 			break;
@@ -397,7 +423,7 @@ void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, Fr
 			profile->timestampDescriptions.push_back(StepToString(vulkan_, step));
 		}
 
-		if (emitLabels) {
+		if (labelOpen) {
 			vkCmdEndDebugUtilsLabelEXT(cmd);
 		}
 	}
@@ -869,8 +895,8 @@ std::string VulkanQueueRunner::StepToString(VulkanContext *vulkan, const VKRStep
 	switch (step.stepType) {
 	case VKRStepType::RENDER:
 	{
-		int w = step.render.framebuffer ? step.render.framebuffer->width : vulkan->GetBackbufferWidth();
-		int h = step.render.framebuffer ? step.render.framebuffer->height : vulkan->GetBackbufferHeight();
+		int w = step.render.framebuffer ? step.render.framebuffer->width : (step.render.swapchain ? (int)step.render.swapchain->extent.width : vulkan->GetBackbufferWidth());
+		int h = step.render.framebuffer ? step.render.framebuffer->height : (step.render.swapchain ? (int)step.render.swapchain->extent.height : vulkan->GetBackbufferHeight());
 		int actual_w = step.render.renderArea.extent.width;
 		int actual_h = step.render.renderArea.extent.height;
 		const char *renderCmd = GetRPTypeName(step.render.renderPassType);
@@ -935,7 +961,8 @@ void VulkanQueueRunner::ApplyRenderPassMerge(std::vector<VKRStep *> &steps) {
 	// we'll scan forward and slurp up any rendering that can be merged across.
 	for (int i = 0; i < (int)steps.size(); i++) {
 		decltype(steps[i]->render) &render_i = steps[i]->render;
-		if (steps[i]->stepType == VKRStepType::RENDER && counts[render_i.framebuffer] > 1) {
+		// Swapchain passes (no framebuffer) aren't merged, there can be several of them to different swapchains.
+		if (steps[i]->stepType == VKRStepType::RENDER && render_i.framebuffer && counts[render_i.framebuffer] > 1) {
 			auto fb = render_i.framebuffer;
 			TinySet<VKRFramebuffer *, 8> touchedFramebuffers;  // must be the same fast-size as the dependencies TinySet for annoying reasons.
 			for (int j = i + 1; j < (int)steps.size(); j++) {
@@ -1201,8 +1228,14 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 
 	int curWidth = step.render.framebuffer ? step.render.framebuffer->width : vulkan_->GetBackbufferWidth();
 	int curHeight = step.render.framebuffer ? step.render.framebuffer->height : vulkan_->GetBackbufferHeight();
+	if (step.render.swapchain) {
+		curWidth = step.render.swapchain->extent.width;
+		curHeight = step.render.swapchain->extent.height;
+	}
 
 	VKRFramebuffer *fb = step.render.framebuffer;
+	// Only the main swapchain is rotated to match the display.
+	const bool rotateToDisplay = !fb && !step.render.swapchain;
 
 	VKRGraphicsPipeline *lastGraphicsPipeline = nullptr;
 	VKRComputePipeline *lastComputePipeline = nullptr;
@@ -1249,21 +1282,30 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 						"expected %d sample count, got %d", fbSampleCount, graphicsPipeline->SampleCount());
 				}
 
-				VkPipeline pipeline;
-
+				Promise<VkPipeline> *promise;
+				bool compileHere = false;
 				{
 					std::lock_guard<std::mutex> lock(graphicsPipeline->mutex_);
-					if (!graphicsPipeline->pipeline[(size_t)rpType]) {
+					promise = graphicsPipeline->pipeline[(size_t)rpType];
+					if (!promise) {
 						// NOTE: If render steps got merged, it can happen that, as they ended during recording,
 						// they didn't know their final render pass type so they created the wrong pipelines in EndCurRenderStep().
 						// Unfortunately I don't know if we can fix it in any more sensible place than here.
 						// Maybe a middle pass. But let's try to just block and compile here for now, this doesn't
 						// happen all that much.
-						graphicsPipeline->pipeline[(size_t)rpType] = Promise<VkPipeline>::CreateEmpty();
-						graphicsPipeline->Create(vulkan_, renderPass->Get(vulkan_, rpType, fbSampleCount), rpType, fbSampleCount, time_now_d(), -1);
+						promise = Promise<VkPipeline>::CreateEmpty();
+						graphicsPipeline->pipeline[(size_t)rpType] = promise;
+						compileHere = true;
 					}
-					pipeline = graphicsPipeline->pipeline[(size_t)rpType]->BlockUntilReady();
 				}
+				// Not under the lock: the main thread takes it for every pipeline a render step used
+				// (EndCurRenderStep), and waiting for the shaders and the compile can take hundreds of ms.
+				// DestroyVariants deletes Promises later, so this one stays valid.
+				if (compileHere) {
+					graphicsPipeline->Create(vulkan_, renderPass->Get(vulkan_, rpType, fbSampleCount), rpType, fbSampleCount, time_now_d(), -1);
+				}
+				PROFILE_THIS_SCOPE("wait_pipeline");
+				VkPipeline pipeline = promise->BlockUntilReady();
 
 				if (pipeline != VK_NULL_HANDLE) {
 					vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -1285,7 +1327,7 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 		}
 
 		case VKRRenderCommand::VIEWPORT:
-			if (fb != nullptr) {
+			if (!rotateToDisplay) {
 				vkCmdSetViewport(cmd, 0, 1, &c.viewport.vp);
 			} else {
 				const VkViewport &vp = c.viewport.vp;
@@ -1304,7 +1346,7 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 
 		case VKRRenderCommand::SCISSOR:
 		{
-			if (fb != nullptr) {
+			if (!rotateToDisplay) {
 				vkCmdSetScissor(cmd, 0, 1, &c.scissor.scissor);
 			} else {
 				// Rendering to backbuffer. Might need to rotate.
@@ -1351,8 +1393,9 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 				_dbg_assert_(set != VK_NULL_HANDLE);
 				vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &set, c.drawIndexed.numUboOffsets, c.drawIndexed.uboOffsets);
 				vkCmdBindIndexBuffer(cmd, c.drawIndexed.ibuffer, c.drawIndexed.ioffset, VK_INDEX_TYPE_UINT16);
-				VkDeviceSize voffset = c.drawIndexed.voffset;
-				vkCmdBindVertexBuffers(cmd, 0, 1, &c.drawIndexed.vbuffer, &voffset);
+				const VkBuffer vbuffers[2] = { c.drawIndexed.vbuffer, c.drawIndexed.vbuffer1 };
+				const VkDeviceSize voffsets[2] = { c.drawIndexed.voffset, c.drawIndexed.voffset1 };
+				vkCmdBindVertexBuffers(cmd, 0, c.drawIndexed.vbuffer1 ? 2 : 1, vbuffers, voffsets);
 				vkCmdDrawIndexed(cmd, c.drawIndexed.count, c.drawIndexed.instances, 0, 0, 0);
 			}
 			break;
@@ -1364,7 +1407,9 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 				_dbg_assert_(set != VK_NULL_HANDLE);
 				vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &set, c.draw.numUboOffsets, c.draw.uboOffsets);
 				if (c.draw.vbuffer) {
-					vkCmdBindVertexBuffers(cmd, 0, 1, &c.draw.vbuffer, &c.draw.voffset);
+					const VkBuffer vbuffers[2] = { c.draw.vbuffer, c.draw.vbuffer1 };
+					const VkDeviceSize voffsets[2] = { c.draw.voffset, c.draw.voffset1 };
+					vkCmdBindVertexBuffers(cmd, 0, c.draw.vbuffer1 ? 2 : 1, vbuffers, voffsets);
 				}
 				vkCmdDraw(cmd, c.draw.count, 1, c.draw.offset, 0);
 			}
@@ -1517,11 +1562,16 @@ VKRRenderPass *VulkanQueueRunner::PerformBindFramebufferAsRenderTarget(const VKR
 			VKRRenderPassStoreAction::STORE, VKRRenderPassStoreAction::DONT_CARE, VKRRenderPassStoreAction::DONT_CARE,
 		};
 		renderPass = GetRenderPass(key);
-		framebuf = backbuffer_;
-
-		// Raw, rotated backbuffer size.
-		w = vulkan_->GetBackbufferWidth();
-		h = vulkan_->GetBackbufferHeight();
+		if (VKRSwapchain *swapchain = step.render.swapchain) {
+			framebuf = swapchain->framebuffers[swapchain->curImage];
+			w = swapchain->extent.width;
+			h = swapchain->extent.height;
+		} else {
+			framebuf = backbuffer_;
+			// Raw, rotated backbuffer size.
+			w = vulkan_->GetBackbufferWidth();
+			h = vulkan_->GetBackbufferHeight();
+		}
 
 		Uint8x4ToFloat4(clearVal[0].color.float32, step.render.clearColor);
 		numClearVals = hasDepth ? 2 : 1;  // We might do depth-less backbuffer in the future, though doubtful of the value.
@@ -1535,7 +1585,7 @@ VKRRenderPass *VulkanQueueRunner::PerformBindFramebufferAsRenderTarget(const VKR
 	rp_begin.framebuffer = framebuf;
 
 	VkRect2D rc = step.render.renderArea;
-	if (!step.render.framebuffer) {
+	if (!step.render.framebuffer && !step.render.swapchain) {
 		// Rendering to backbuffer, must rotate, just like scissors.
 		DisplayRect<int> rotated_rc{ rc.offset.x, rc.offset.y, (int)rc.extent.width, (int)rc.extent.height };
 		RotateRectToDisplay(rotated_rc, vulkan_->GetBackbufferWidth(), vulkan_->GetBackbufferHeight());
@@ -1544,6 +1594,14 @@ VKRRenderPass *VulkanQueueRunner::PerformBindFramebufferAsRenderTarget(const VKR
 		rc.offset.y = rotated_rc.y;
 		rc.extent.width = rotated_rc.w;
 		rc.extent.height = rotated_rc.h;
+	}
+	// The area comes from the draws' scissors, which can reach past the framebuffer: Ridge Racer 2 scissors to 273
+	// lines on a 272 line buffer, and 272 wide on a 256 wide one. The render area must not (VUID-VkRenderPassBeginInfo-pNext-02852).
+	if (rc.offset.x + (int)rc.extent.width > w) {
+		rc.extent.width = std::max(0, w - rc.offset.x);
+	}
+	if (rc.offset.y + (int)rc.extent.height > h) {
+		rc.extent.height = std::max(0, h - rc.offset.y);
 	}
 
 	recordBarrier_.Flush(cmd);

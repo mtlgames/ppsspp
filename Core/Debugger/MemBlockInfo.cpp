@@ -127,6 +127,14 @@ MemSlabMap::~MemSlabMap() {
 }
 
 bool MemSlabMap::Mark(uint32_t addr, uint32_t size, uint64_t ticks, uint32_t pc, bool allocated, const char *tag, size_t tagLen) {
+	if (addr >= MAX_SIZE) {
+		return false;
+	}
+	// The size comes from the game. If addr + size wraps, Split() makes a slab that ends before it
+	// starts, and a later FillHeads() on it writes far outside heads_.
+	if (size > MAX_SIZE - addr) {
+		size = MAX_SIZE - addr;
+	}
 	uint32_t end = addr + size;
 	Slab *slab = FindSlab(addr);
 	Slab *firstMatch = nullptr;
@@ -430,11 +438,8 @@ void MemSlabMap::FillHeads(Slab *slab) {
 	}
 
 	// Now replace all the rest - we definitely cover the start of them.
-	Slab **next = &heads_[slice + 1];
-	// We want to set slice + 1 through endSlice, inclusive.
-	size_t c = endSlice - slice;
-	for (size_t i = 0; i < c; ++i) {
-		next[i] = slab;
+	for (uint32_t i = slice + 1; i <= endSlice; ++i) {
+		heads_[i] = slab;
 	}
 }
 
@@ -443,11 +448,14 @@ size_t FormatMemWriteTagAtNoFlush(char *buf, size_t sz, const char *prefix, size
 void FlushPendingMemInfo() {
 	// This lock prevents us from another thread reading while we're busy flushing.
 	std::lock_guard<std::mutex> guard(pendingReadMutex);
-	std::vector<PendingNotifyMem> thisBatch;
+	// Kept from flush to flush (under pendingReadMutex), and swapped with the pending ones. A new vector each time
+	// was 160 KB of fresh pages for the notifying thread to fault in, several times a frame in a game that loads
+	// many CLUTs.
+	static std::vector<PendingNotifyMem> thisBatch;
+	thisBatch.clear();
 	{
 		std::lock_guard<std::mutex> guard(pendingWriteMutex);
-		thisBatch = std::move(pendingNotifies);
-		pendingNotifies.clear();
+		thisBatch.swap(pendingNotifies);
 		pendingNotifies.reserve(MAX_PENDING_NOTIFIES);
 
 		pendingNotifyMinAddr1 = 0xFFFFFFFF;

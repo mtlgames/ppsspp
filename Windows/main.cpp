@@ -127,6 +127,8 @@ static std::string g_gpuDriverVersion;
 static std::string g_computerName;
 
 static std::string g_restartArgs;
+// Passed on when restarting with new arguments, so the new instance uses the same folders.
+static std::string g_folderArgs;
 
 int g_activeWindow = 0;
 int g_lastNumInstances = 0;
@@ -334,7 +336,16 @@ static float ScreenDPI() {
 	return 96.0f;  // TODO UWP
 }
 #else
+// --dpi and --mobile-ui.
+static float g_forcedDPIScale = 0.0f;
+static bool g_mobileUI = false;
+// --safe-insets, in pixels: left, top, right, bottom.
+static float g_safeInsets[4];
+
 static float ScreenDPI() {
+	if (g_forcedDPIScale > 0.0f) {
+		return 96.0f * g_forcedDPIScale;
+	}
 	HDC screenDC = GetDC(nullptr);
 	int dotsPerInch = GetDeviceCaps(screenDC, LOGPIXELSY);
 	ReleaseDC(nullptr, screenDC);
@@ -379,7 +390,7 @@ int64_t System_GetPropertyInt(SystemProperty prop) {
 	case SYSPROP_AUDIO_FRAMES_PER_BUFFER:
 		return g_audioBackend ? g_audioBackend->PeriodFrames() : -1;
 	case SYSPROP_DEVICE_TYPE:
-		return DEVICE_TYPE_DESKTOP;
+		return g_mobileUI ? DEVICE_TYPE_MOBILE : DEVICE_TYPE_DESKTOP;
 	case SYSPROP_DISPLAY_COUNT:
 		return GetSystemMetrics(SM_CMONITORS);
 	case SYSPROP_KEYBOARD_LAYOUT:
@@ -401,9 +412,13 @@ int64_t System_GetPropertyInt(SystemProperty prop) {
 	{
 		SYSTEM_POWER_STATUS status{};
 		if (GetSystemPowerStatus(&status)) {
+			// -1 without a battery (a desktop), like SDL_GetPowerInfo.
+			if (status.BatteryFlag == 128 || status.BatteryFlag == 255) {
+				return -1;
+			}
 			return status.BatteryLifePercent < 255 ? status.BatteryLifePercent : 100;
 		} else {
-			return 100;
+			return -1;
 		}
 	}
 	default:
@@ -429,13 +444,13 @@ float System_GetPropertyFloat(SystemProperty prop) {
 		return 80.0f;
 #else
 	case SYSPROP_DISPLAY_SAFE_INSET_LEFT:
-		return 0.0f;
+		return g_safeInsets[0] * g_display.dpi_scale_x;
 	case SYSPROP_DISPLAY_SAFE_INSET_RIGHT:
-		return 0.0f;
+		return g_safeInsets[2] * g_display.dpi_scale_x;
 	case SYSPROP_DISPLAY_SAFE_INSET_TOP:
-		return 0.0f;
+		return g_safeInsets[1] * g_display.dpi_scale_y;
 	case SYSPROP_DISPLAY_SAFE_INSET_BOTTOM:
-		return 0.0f;
+		return g_safeInsets[3] * g_display.dpi_scale_y;
 
 #endif
 	default:
@@ -445,6 +460,9 @@ float System_GetPropertyFloat(SystemProperty prop) {
 
 bool System_GetPropertyBool(SystemProperty prop) {
 	switch (prop) {
+	case SYSPROP_DISPLAY_HAS_CAMERA_CUTOUT:
+		// Like the phones --safe-insets stands in for, so that the side insets are kept.
+		return g_safeInsets[0] != 0.0f || g_safeInsets[1] != 0.0f || g_safeInsets[2] != 0.0f || g_safeInsets[3] != 0.0f;
 	case SYSPROP_HAS_TEXT_CLIPBOARD:
 	case SYSPROP_HAS_DEBUGGER:
 	case SYSPROP_HAS_FILE_BROWSER:
@@ -469,7 +487,11 @@ bool System_GetPropertyBool(SystemProperty prop) {
 #ifdef GOLD
 		return true;
 #else
-		return false;
+	{
+		// PPSSPP_BUILD=GOLD makes a normal build look like Gold, for screenshots.
+		static const bool goldFromEnv = getenv("PPSSPP_BUILD") && !strcmp(getenv("PPSSPP_BUILD"), "GOLD");
+		return goldFromEnv;
+	}
 #endif
 	case SYSPROP_CAN_JIT:
 		return true;
@@ -514,7 +536,7 @@ void System_Notify(SystemNotification notification) {
 	case SystemNotification::BOOT_DONE:
 	{
 		if (g_symbolMap)
-			g_symbolMap->SortSymbols();  // Always fired from the CPU/NativeFrame thread, see AGENTS.md
+			g_symbolMap->SortSymbols();  // Fired from the CPU/NativeFrame thread. See docs/DebuggerThreading.md.
 		PostMessage(MainWindow::GetHWND(), WM_USER + 1, 0, 0);
 
 		if (Achievements::HardcoreModeActive()) {
@@ -553,8 +575,10 @@ void System_Notify(SystemNotification notification) {
 		break;
 
 	case SystemNotification::SYMBOL_MAP_UPDATED:
+		// Fired by whichever thread just changed the map: the CPU thread, or the loader thread while
+		// booting (see PSP_IsBooting). See docs/DebuggerThreading.md.
 		if (g_symbolMap)
-			g_symbolMap->SortSymbols();  // Always fired from the CPU/NativeFrame thread, see AGENTS.md
+			g_symbolMap->SortSymbols();
 		PostMessage(MainWindow::GetHWND(), WM_USER + 1, 0, 0);
 		break;
 
@@ -637,7 +661,7 @@ static std::wstring FinalizeFilter(std::wstring filter) {
 static std::wstring MakeWindowsFilter(BrowseFileType type) {
 	switch (type) {
 	case BrowseFileType::BOOTABLE:
-		return FinalizeFilter(L"All supported file types (*.iso *.cso *.chd *.pbp *.elf *.prx *.zip *.ppdmp)|*.pbp;*.elf;*.iso;*.cso;*.chd;*.prx;*.zip;*.ppdmp|PSP ROMs (*.iso *.cso *.chd *.pbp *.elf *.prx)|*.pbp;*.elf;*.iso;*.cso;*.chd;*.prx|Homebrew/Demos installers (*.zip)|*.zip|All files (*.*)|*.*||");
+		return FinalizeFilter(L"All supported file types (*.iso *.cso *.chd *.pbp *.elf *.prx *.zip *.ppdmp *.cue *.ccd *.mds *.mdf *.bin *.img)|*.pbp;*.elf;*.iso;*.cso;*.chd;*.prx;*.zip;*.ppdmp;*.cue;*.ccd;*.mds;*.mdf;*.bin;*.img|PSP ROMs (*.iso *.cso *.chd *.pbp *.elf *.prx)|*.pbp;*.elf;*.iso;*.cso;*.chd;*.prx|PS1 disc images (*.cue *.ccd *.mds *.mdf *.chd *.bin *.img *.iso *.pbp)|*.cue;*.ccd;*.mds;*.mdf;*.chd;*.bin;*.img;*.iso;*.pbp|Homebrew/Demos installers (*.zip)|*.zip|All files (*.*)|*.*||");
 	case BrowseFileType::SAVE_STATE:
 		return FinalizeFilter(L"Save state files (*.ppst)|*.ppst|All files (*.*)|*.*||");
 	case BrowseFileType::INI:
@@ -670,6 +694,9 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 	{
 		g_restartArgs = param1;
 		if (!g_restartArgs.empty()) {
+			if (!g_folderArgs.empty()) {
+				g_restartArgs = g_folderArgs + " " + g_restartArgs;
+			}
 			AddDebugRestartArgs();
 		}
 		g_Config.bRestartRequired = true;
@@ -1147,6 +1174,26 @@ void HandleGraphicsFailure(const std::string &errorMessage) {
 	return;
 }
 
+// Whether a key down is one of the accelerator table's shortcuts, with the same modifiers held.
+static bool IsAcceleratorKey(const std::vector<ACCEL> &table, const MSG &msg) {
+	BYTE modifiers = FVIRTKEY;
+	if (GetKeyState(VK_CONTROL) & 0x8000) {
+		modifiers |= FCONTROL;
+	}
+	if (GetKeyState(VK_SHIFT) & 0x8000) {
+		modifiers |= FSHIFT;
+	}
+	if (GetKeyState(VK_MENU) & 0x8000) {
+		modifiers |= FALT;
+	}
+	for (const ACCEL &accel : table) {
+		if (accel.key == msg.wParam && (accel.fVirt & (FVIRTKEY | FCONTROL | FSHIFT | FALT)) == modifiers) {
+			return true;
+		}
+	}
+	return false;
+}
+
 int WINAPI WinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPSTR szCmdLine, int iCmdShow) {
 	const std::vector<std::wstring> wideArgs = GetWideCmdLine();
 	// Check for the Vulkan workaround before any serious init.
@@ -1187,10 +1234,20 @@ int WINAPI WinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPSTR szCmdLin
 		// Continue with launch.
 		break;
 	}
+	g_folderArgs = cmdLineOptions.FolderArgsForRestart();
 
 	if (iCmdShow == SW_MAXIMIZE) {
 		// Consider this to mean --fullscreen. I guess frontends might use it?
 		cmdLineOptions.fullscreen = true;
+	}
+
+	g_mobileUI = cmdLineOptions.mobileUI.value_or(false);
+	g_forcedDPIScale = (float)cmdLineOptions.dpi.value_or(0.0);
+	if (cmdLineOptions.safeInsets.has_value()) {
+		if (sscanf(cmdLineOptions.safeInsets.value().c_str(), "%f,%f,%f,%f", &g_safeInsets[0], &g_safeInsets[1], &g_safeInsets[2], &g_safeInsets[3]) != 4) {
+			fprintf(stderr, "Error: --safe-insets takes LEFT,TOP,RIGHT,BOTTOM\n");
+			return 1;
+		}
 	}
 
 	SetCurrentThreadName("Main");
@@ -1257,12 +1314,25 @@ int WINAPI WinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPSTR szCmdLin
 		UnRegisterCMPTMFApis();
 	}
 
+	if (cmdLineOptions.dpi.has_value()) {
+		// The scale asked for is the one to get, without the UI size setting on top.
+		g_Config.iUIScaleFactor = 0;
+		g_Config.DoNotSaveSetting(&g_Config.iUIScaleFactor);
+	}
+	if (cmdLineOptions.xres.has_value() && cmdLineOptions.yres.has_value()) {
+		MainWindow::ForceClientSize(cmdLineOptions.xres.value(), cmdLineOptions.yres.value());
+	}
+
 	ContextMenuInit(_hInstance);
 	MainWindow::Init(_hInstance);
 	MainWindow::Show(_hInstance);
 
 	HWND hwndMain = MainWindow::GetHWND();
 	Achievements::InitializeRAIntegration(hwndMain);
+
+	if (cmdLineOptions.gameWindow.value_or(false)) {
+		MainWindow::CreateGameWindow();
+	}
 
 	//initialize custom controls
 	CtrlDisAsmView::init();
@@ -1321,6 +1391,8 @@ int WINAPI WinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPSTR szCmdLin
 
 	HACCEL hAccelTable = LoadAccelerators(_hInstance, (LPCTSTR)IDR_ACCELS);
 	HACCEL hDebugAccelTable = LoadAccelerators(_hInstance, (LPCTSTR)IDR_DEBUGACCELS);
+	std::vector<ACCEL> mainAccels(CopyAcceleratorTable(hAccelTable, nullptr, 0));
+	CopyAcceleratorTable(hAccelTable, mainAccels.data(), (int)mainAccels.size());
 
 	//so.. we're at the message pump of the GUI thread
 	for (MSG msg; GetMessage(&msg, NULL, 0, 0); ) { // for no quit
@@ -1332,6 +1404,14 @@ int WINAPI WinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPSTR szCmdLin
 			if (msg.hwnd != hwndMain && msg.wParam == VK_ESCAPE) {
 				BringWindowToTop(hwndMain);
 			}
+		}
+
+		// A held shortcut key auto-repeats (bit 30 of lParam: the key was already down). None of the
+		// main window's shortcuts (reset, stop, the savestate keys, fullscreen, ...) should run again
+		// for that, so drop the repeat. The debugger's stepping keys do repeat.
+		if (g_activeWindow == WINDOW_MAINWINDOW && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+			(msg.lParam & (1 << 30)) && g_Config.bSystemControls && IsAcceleratorKey(mainAccels, msg)) {
+			continue;
 		}
 
 		// Translate accelerators and dialog messages...

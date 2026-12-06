@@ -47,7 +47,7 @@ CopyableText::CopyableText(ImageID imageID, std::string_view text, UI::LinearLay
 	});
 }
 
-TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, UI::LayoutParams *layoutParams) : UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams) {
+TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, ImageID titleIcon, UI::LayoutParams *layoutParams) : UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams) {
 	using namespace UI;
 	SetSpacing(10.0f);
 	if (!layoutParams) {
@@ -57,18 +57,24 @@ TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, 
 
 	if (!(flags & TopBarFlags::NoBackButton)) {
 		auto dlg = GetI18NCategory(I18NCat::DIALOG);
-		backButton_ = Add(new Choice(ImageID("I_NAVIGATE_BACK"), new LinearLayoutParams(ITEM_HEIGHT, ITEM_HEIGHT)));
+		backButton_ = Add(new Choice(ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams(ITEM_HEIGHT, ITEM_HEIGHT)));
 		backButton_->OnClick.Add([](UI::EventParams &e) {
 			e.bubbleResult = DR_BACK;
 		});
-	} else {
-		Add(new Spacer(4.0f));
+		backButton_->SetRoundCorners();
+	}
+
+	if (titleIcon.isValid()) {
+		Add(new ImageView(titleIcon, "", new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER)));
 	}
 
 	if (!title.empty()) {
-		TextView *titleView = Add(new TextView(title, ALIGN_VCENTER, false, new LinearLayoutParams(1.0f, Gravity::G_VCENTER)));
+		TextView *titleView = Add(new TextView(title, ALIGN_VCENTER | FLAG_ELLIPSIZE_TEXT, false, new LinearLayoutParams(1.0f, Gravity::G_VCENTER)));
 		titleView->SetTextColor(ctx.GetTheme().itemStyle.fgColor);
 		titleView->SetBig(true);
+		if (flags & TopBarFlags::DropShadowTitle) {
+			titleView->SetShadow(true);
+		}
 		// If using HCENTER, to balance the centering, add a spacer on the right.
 		// Add(new Spacer(50.0f));
 	}
@@ -78,6 +84,7 @@ TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, 
 		contextMenuButton_->OnClick.Add([this](UI::EventParams &e) {
 			this->OnContextMenuClick.Trigger(e);
 		});
+		contextMenuButton_->SetRoundCorners();
 	}
 }
 
@@ -131,6 +138,10 @@ private:
 	int textureHeight_ = 0;
 };
 
+UI::View *CreateGameIconView(const Path &gamePath, UI::LayoutParams *layoutParams) {
+	return new SimpleGameIconView(gamePath, layoutParams);
+}
+
 PaneTitleBar::PaneTitleBar(const Path &gamePath, std::string_view title, const std::string_view settingsCategory, UI::LayoutParams *layoutParams) 
 	: UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams), gamePath_(gamePath) {
 	using namespace UI;
@@ -143,7 +154,7 @@ PaneTitleBar::PaneTitleBar(const Path &gamePath, std::string_view title, const s
 	auto dlg = GetI18NCategory(I18NCat::DIALOG);
 
 	if (!title.empty()) {
-		SimpleTextView *titleView = Add(new SimpleTextView(title, new LinearLayoutParams(0.0f, Gravity::G_VCENTER, Margins(8, 0, 20, 0))));
+		SimpleTextView *titleView = Add(new SimpleTextView(title, new LinearLayoutParams(0.0f, Gravity::G_VCENTER, Margins(12, 0, 20, 0))));
 		titleView->SetBig(true);
 		// If using HCENTER, to balance the centering, add a spacer on the right.
 	}
@@ -215,8 +226,8 @@ void GameImageView::Draw(UIContext &dc) {
 
 	Draw::Texture *texture = tex->texture;
 
-	float textureWidth_ = texture->Width() * scale_;
-	float textureHeight_ = texture->Height() * scale_;
+	float textureWidth_ = texture->Width();
+	float textureHeight_ = texture->Height();
 
 	// Fade icon with the backgrounds.
 	double loadTime = info->icon.timeLoaded;
@@ -232,13 +243,16 @@ void GameImageView::Draw(UIContext &dc) {
 	int x = bounds_.x + (bounds_.w - nw) / 2.0f;
 
 	dc.Flush();
+	dc.RebindTexture();
+	dc.DrawRectDropShadow(bounds_, 10.0f, 0.7f);
+	dc.Flush();
 	dc.GetDrawContext()->BindTexture(0, texture);
 	dc.Draw()->Rect(x, bounds_.y, nw, bounds_.h, color);
 	dc.Flush();
 	dc.RebindTexture();
 }
 
-void AddRotationPicker(ScreenManager *screenManager, UI::ViewGroup *parent, bool text) {
+UI::View *AddRotationPicker(ScreenManager *screenManager, UI::ViewGroup *parent, bool text) {
 	using namespace UI;
 	static const char *screenRotation[] = { "Auto", "Landscape", "Portrait", "Landscape Reversed", "N/A", "Landscape Auto"};
 	static const std::map<int, ImageID> screenRotationIcons{
@@ -265,6 +279,7 @@ void AddRotationPicker(ScreenManager *screenManager, UI::ViewGroup *parent, bool
 		INFO_LOG(Log::System, "New display rotation: %d", g_Config.iScreenRotation);
 		System_Notify(SystemNotification::ROTATE_UPDATED);
 	});
+	return rot;
 }
 
 void GameInfoBGView::Draw(UIContext &dc) {
@@ -299,7 +314,7 @@ void GameInfoBGView::Draw(UIContext &dc) {
 SettingHint::SettingHint(std::string_view text, UI::View *setting)
 	: UI::TextView(text, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT)), setting_(setting) {
 	SetTextSize(UI::TextSize::Tiny);
-	SetPadding(UI::Margins(14, 0, 12, 8));
+	SetPadding(UI::Margins(12, 0, 12, 8));
 	SetAlign(FLAG_WRAP_TEXT);
 }
 
@@ -307,7 +322,9 @@ void SettingHint::Draw(UIContext &dc) {
 	const bool enabled = setting_ ? setting_->IsEnabled() : true;
 	const UI::Style &style = enabled ? dc.GetTheme().itemStyle : dc.GetTheme().itemDisabledStyle;
 	SetTextColor(style.fgColor);  // bit hacky but works
-	dc.FillRect(style.background, bounds_);
+	if (setting_) {
+		dc.FillRoundRect(style.background, bounds_, dc.GetTheme().choiceRoundRadius, roundCorners_);
+	}
 	UI::TextView::Draw(dc);
 }
 
@@ -323,7 +340,7 @@ void SearchBar::Draw(UIContext &dc) {
 		dc.Draw()->DrawImage(searchIcon, bounds_.x + leftMargin, bounds_.centerY(), 1.0f, 0xFFFFFFFF, ALIGN_VCENTER);
 		leftMargin += image->w + 10;
 	}
-	dc.DrawText(searchFilter_, bounds_.x + leftMargin, bounds_.centerY(), 0xFFFFFFFF, ALIGN_VCENTER);
+	dc.DrawText(dc.GetTheme().uiFont, searchFilter_, bounds_.x + leftMargin, bounds_.centerY(), 0xFFFFFFFF, ALIGN_VCENTER);
 }
 
 SearchBar::SearchBar(UI::LayoutParams *params) : UI::InertView(params) {
@@ -522,6 +539,7 @@ bool ViewSearch::Key(UI::ViewGroup *viewGroup, const KeyInput &input) {
 }
 
 PMFVideoTexture::PMFVideoTexture(std::string data) : data_(std::move(data)) {
+	hasAudio_ = pmf_has_audio((const uint8_t *)data_.data(), data_.size());
 	player_ = pmf_create();
 	if (pmf_init(player_, (const uint8_t *)data_.data(), data_.size(), &width_, &height_) != 0) {
 		ERROR_LOG(Log::G3D, "Couldn't load pmf");
@@ -536,6 +554,10 @@ PMFVideoTexture::~PMFVideoTexture() {
 		pmf_destroy(player_);
 		player_ = nullptr;
 	}
+}
+
+bool PMFVideoTexture::ReachedEnd() const {
+	return pmf_reached_end(player_);
 }
 
 void PMFVideoTexture::DeviceLost() {
@@ -570,4 +592,15 @@ Draw::Texture *PMFVideoTexture::Update(Draw::DrawContext *draw, double timeSecon
 		curFrame_ = draw->CreateTexture(desc);
 	}
 	return curFrame_;
+}
+
+void PMFVideoTexture::DrawFrame(UIContext &dc, const Bounds &bounds) {
+	if (!curFrame_) {
+		return;
+	}
+	dc.Flush();
+	dc.GetDrawContext()->BindTexture(0, curFrame_);
+	dc.Draw()->DrawTexRect(bounds, 0.0f, 0.0f, 1.0f, 1.0f, 0xFFFFFFFF);
+	dc.Flush();
+	dc.RebindTexture();
 }

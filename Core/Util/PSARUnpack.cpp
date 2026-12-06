@@ -511,7 +511,8 @@ public:
 
 private:
 	// Decrypts one record into 'out'. Returns the decrypted size, or <= 0 on failure.
-	int DecodeBlock(u32 offset, u32 cbIn, std::vector<u8> &out);
+	// quiet: a failure is expected (we're guessing the size), so don't log it.
+	int DecodeBlock(u32 offset, u32 cbIn, std::vector<u8> &out, bool quiet = false);
 	// Decodes the current entry's contents, if that hasn't happened yet.
 	void EnsureContents();
 
@@ -543,7 +544,7 @@ private:
 	std::vector<u8> block2_;
 };
 
-int PSARReader::DecodeBlock(u32 offset, u32 cbIn, std::vector<u8> &out) {
+int PSARReader::DecodeBlock(u32 offset, u32 cbIn, std::vector<u8> &out, bool quiet) {
 	if (cbIn == 0 || cbIn > PSAR_MAX_ENTRY_BYTES || offset >= size_) {
 		return -1;
 	}
@@ -579,7 +580,7 @@ int PSARReader::DecodeBlock(u32 offset, u32 cbIn, std::vector<u8> &out) {
 	}
 
 	const int decrypted = pspDecryptPRX(out.data(), out.data(), cbIn);
-	if (decrypted <= 0) {
+	if (decrypted <= 0 && !quiet) {
 		WARN_LOG(Log::Loader, "PSAR: block at %u (%u bytes) failed to decrypt: %d, tag %08x", offset, cbIn, decrypted, ReadU32(out.data() + 0xD0));
 	}
 	return decrypted;
@@ -619,7 +620,9 @@ bool PSARReader::Init(std::string *error) {
 		return false;
 	}
 
-	// The first block is a text record ending in the firmware version, e.g. "...,6.61".
+	// The first block is a text record ending in the firmware version, e.g. "...,6.61". In a version
+	// 1 archive it's only numbers (1.00's: the build, 106, and the record count, 214) and this finds
+	// no text, so UnpackPSAR() takes the version from the firmware's version.txt instead.
 	const char *text = (const char *)block_.data() + 0x10;
 	const size_t textLen = strnlen(text, PSAR_ENTRY_SIZE - 0x10);
 	const std::string_view firstLine(text, textLen);
@@ -640,14 +643,15 @@ bool PSARReader::Init(std::string *error) {
 
 	if (!oldschool_) {
 		// The second block's size isn't recorded anywhere, so try the ones real updaters use.
-		// 100 covers most, 2.7x is bigger, and some store it in the first block.
-		const u32 candidates[] = { 100, 144, ReadU16(block_.data() + 0x90) };
+		// 100 covers most, 2.7x is bigger, and some store it in the first block. That one is the
+		// unpadded size (408 in a 6.61 updater) and the block is padded to 16 bytes.
+		const u32 candidates[] = { 100, 144, (ReadU16(block_.data() + 0x90) + 15u) & ~15u };
 		decoded = -1;
 		for (u32 candidate : candidates) {
 			if (candidate == 0) {
 				continue;
 			}
-			decoded = DecodeBlock(pos_, overhead_ + candidate, block2_);
+			decoded = DecodeBlock(pos_, overhead_ + candidate, block2_, true);
 			if (decoded > 0) {
 				break;
 			}
@@ -695,6 +699,13 @@ int PSARReader::NextEntry(std::string *error) {
 
 	const u32 chunkSize = ReadU32(block_.data() + 0x104);
 	const u32 expandedSize = ReadU32(block_.data() + 0x108);
+	// pos_ is a u32, so a huge chunk would wrap it back to an earlier entry and loop forever.
+	// Check against the file, not limit_: the last entry's contents can run past the size the
+	// header declares (1.x updaters, and the 3.60, 4.21 and 5.70 PSARs).
+	if (chunkSize > size_ - std::min((size_t)pos_, size_)) {
+		*error = StringFromFormat("Entry '%s' runs past the end of the archive (%u bytes)", entryName_.c_str(), chunkSize);
+		return -1;
+	}
 
 	if (expandedSize == 0) {
 		entryIsDirectory_ = true;
@@ -729,7 +740,13 @@ void PSARReader::EnsureContents() {
 	if (entryCompression_ == PSARCompression::Zlib) {
 		entryData_.resize(contentExpandedSize_);
 		uLongf destLen = contentExpandedSize_;
-		const int zResult = uncompress(entryData_.data(), &destLen, block2_.data(), decoded);
+		uLong sourceLen = decoded;
+		int zResult = uncompress2(entryData_.data(), &destLen, block2_.data(), &sourceLen);
+		// Handle zip streams missing their Adler-32 checksum (the pre-decrypted 3.60 archive's). The
+		// input runs out with the output full, which zlib 1.4 reports as Z_DATA_ERROR, 1.3 as Z_BUF_ERROR.
+		if ((zResult == Z_BUF_ERROR || zResult == Z_DATA_ERROR) && sourceLen == (uLong)decoded && destLen == contentExpandedSize_ && decrypted_) {
+			zResult = Z_OK;
+		}
 		if (zResult != Z_OK || destLen != contentExpandedSize_) {
 			WARN_LOG(Log::Loader, "PSAR: inflate failed for '%s' (%d)", entryName_.c_str(), zResult);
 			entryData_.clear();
@@ -860,6 +877,8 @@ private:
 	bool quit_ = false;
 };
 
+static void ParseVersionTxt(std::string_view contents, InstalledFirmwareInfo *info);
+
 bool UnpackPSAR(const u8 *psar, size_t psarSize, const Path &outputDir, const PSARUnpackOptions &options, PSARUnpackStats *stats, std::string *error) {
 	PSARUnpackStats localStats;
 	if (!stats) {
@@ -988,6 +1007,15 @@ bool UnpackPSAR(const u8 *psar, size_t psarSize, const Path &outputDir, const PS
 		}
 
 		realName = CanonicalFlashPath(realName);
+
+		// A version 1 archive (1.00) has no version record, so take it from the firmware's own
+		// version.txt, whether or not a filter wants that file.
+		if (stats->firmwareVersion.empty() && equalsNoCase(realName, "flash0:/vsh/etc/version.txt")) {
+			const std::vector<u8> &data = reader.entryData();
+			InstalledFirmwareInfo info;
+			ParseVersionTxt(std::string_view((const char *)data.data(), data.size()), &info);
+			stats->firmwareVersion = info.version;
+		}
 
 		if (realName.empty()) {
 			// No list claimed this one. Still worth writing out under its short name, but a
@@ -1305,6 +1333,31 @@ void ReadInstalledFirmwareInfo(const Path &nandRoot, InstalledFirmwareInfo *info
 	if (File::ReadTextFileToString(flash0 / "vsh/etc/version.txt", &versionTxt)) {
 		ParseVersionTxt(versionTxt, info);
 	}
+
+	// 3.x names them nandipl_psp1000.bin and nandipl_psp2000.ipl (psp02h in 4.x), 5.x on nandipl_01g.bin
+	// and so on. Older firmwares have one psp_ipl.bin or psp_nandipl.bin for every model.
+	std::vector<File::FileInfo> ipls;
+	File::GetFilesInDir(nandRoot / "ipl", &ipls);
+	bool anyModelTagged = false;
+	for (const File::FileInfo &ipl : ipls) {
+		const std::string name = ipl.name;
+		const bool for1000 = name.find("psp1000") != std::string::npos || name.find("_01g") != std::string::npos;
+		const bool for2000 = name.find("psp2000") != std::string::npos || name.find("psp02h") != std::string::npos || name.find("_02g") != std::string::npos;
+		info->forPSP1000 |= for1000;
+		info->forPSP2000 |= for2000;
+		anyModelTagged |= for1000 || for2000 || name.find("g.") != std::string::npos;
+	}
+	if (!anyModelTagged) {
+		info->forPSP1000 = true;
+		info->forPSP2000 = true;
+	}
+}
+
+bool InstalledFirmwareFitsModel(const InstalledFirmwareInfo &info, int pspModel) {
+	if (!info.hasVsh) {
+		return true;
+	}
+	return pspModel == PSP_MODEL_FAT ? info.forPSP1000 : info.forPSP2000;
 }
 
 bool EraseInstalledFirmware(const Path &nandRoot, std::string *error) {
@@ -1319,7 +1372,51 @@ bool EraseInstalledFirmware(const Path &nandRoot, std::string *error) {
 			success = false;
 		}
 	}
+
+	// Also reset the category version.
+	g_Config.iSceRegCategoryVersion = 1;
 	return success;
+}
+
+int SceRegCategoryVersionForFirmware(std::string_view version) {
+	// The default of /REGISTRY/category_version in each firmware's registry schema, a table of
+	// { name, type, size, default } entries in vsh/module/vshmain.prx (common_util.prx before 2.00).
+	// When the stored version is below this, the shell writes the default of every key added since
+	// that version (from 1, that includes umd_autoboot). One above it means a corrupt registry.
+	static const struct {
+		int firmware;  // The first firmware with this version, as FirmwareVersionToInt() gives it.
+		int categoryVersion;
+	} versions[] = {
+		{ 100, 0x00 }, { 150, 0x01 }, { 200, 0x06 }, { 250, 0x13 }, { 260, 0x14 }, { 270, 0x1b },
+		{ 280, 0x20 }, { 300, 0x26 }, { 310, 0x2c }, { 330, 0x31 }, { 350, 0x35 }, { 360, 0x36 },
+		{ 370, 0x3b }, { 380, 0x3e }, { 395, 0x40 }, { 405, 0x43 }, { 420, 0x46 }, { 500, 0x4c },
+		{ 550, 0x58 }, { 570, 0x61 }, { 600, 0x63 }, { 620, 0x64 }, { 630, 0x66 },
+	};
+	const int fw = FirmwareVersionToInt(version);
+	if (fw < versions[0].firmware) {
+		return 1;
+	}
+	int categoryVersion = versions[0].categoryVersion;
+	for (const auto &v : versions) {
+		if (fw >= v.firmware) {
+			categoryVersion = v.categoryVersion;
+		}
+	}
+	return categoryVersion;
+}
+
+int SceRegCategoryVersionAfterInstall(int storedVersion, int schemaVersion) {
+	// A shell upgrades the registry itself at its first boot: it writes the default of every key added
+	// since the stored version and stores its own (seen booting 3.71 and 6.61 on older versions). So an
+	// upgrade leaves the stored version alone. A PSP can't be downgraded, and an older shell takes a newer
+	// version for a corrupt registry, so a downgrade goes back to 1. Its first boot then rewrites every
+	// key added since 1.50, which includes the theme, colour, wallpaper and UMD autoboot settings; the
+	// language, nickname, button assignment, date and time keys are older and stay. Keeping a newer
+	// shell's values across a downgrade and back broke the theme settings and then 6.61's boot (#22909).
+	if (storedVersion > schemaVersion) {
+		return 1;
+	}
+	return storedVersion;
 }
 
 int FirmwareVersionToInt(std::string_view version) {
@@ -1354,6 +1451,72 @@ bool FirmwareVersionSupportsVSH(std::string_view version) {
 	// The lower bound is a sanity check rather than a real limit. 1.50 is the oldest firmware
 	// there is, so anything below it isn't a version string we wrote.
 	return FirmwareVersionToInt(version) >= 150;
+}
+
+// Measured by booting Bourne Supremacy with auto-start on: 2.71 through 6.61 reach its disc menu.
+// 1.50, 2.00 and 2.60 crash in video_plugin or paf as soon as the disc is in the drive, and 2.50
+// says the system software (version ".") is too old for it.
+const char *const UMD_VIDEO_MIN_FIRMWARE = "2.71";
+
+bool FirmwareVersionPlaysUmdVideo(std::string_view version) {
+	return FirmwareVersionSupportsVSH(version) && FirmwareVersionToInt(version) >= FirmwareVersionToInt(UMD_VIDEO_MIN_FIRMWARE);
+}
+
+Path InstalledFirmwareFile(std::string_view flash0Path) {
+	if (g_Config.nandRootDirectory.empty()) {
+		return Path();
+	}
+	return g_Config.nandRootDirectory / "flash0" / flash0Path;
+}
+
+bool InstalledFirmwareHasFile(std::string_view flash0Path) {
+	const Path path = InstalledFirmwareFile(flash0Path);
+	return !path.empty() && File::Exists(path);
+}
+
+bool InstalledFirmwareRunsPS1Discs() {
+	// The POPS managers PopsBoot knows for converted EBOOTs: 3.95 to 6.61. A version in between that it
+	// doesn't know fails the boot with a message saying so.
+	InstalledFirmwareInfo info;
+	ReadInstalledFirmwareInfo(g_Config.nandRootDirectory, &info, false);
+	const int version = FirmwareVersionToInt(info.version);
+	return version >= 395 && version <= 661 && InstalledFirmwareHasFile("kd/popsman.prx");
+}
+
+Path GetUmdVideoVSHPath() {
+	InstalledFirmwareInfo info;
+	ReadInstalledFirmwareInfo(g_Config.nandRootDirectory, &info, false);
+	if (!info.hasVsh || !FirmwareVersionPlaysUmdVideo(info.version)) {
+		return Path();
+	}
+	return InstalledFirmwareFile("vsh/module/vshmain.prx");
+}
+
+Path GetVSHBootPath() {
+	InstalledFirmwareInfo info;
+	ReadInstalledFirmwareInfo(g_Config.nandRootDirectory, &info, false);
+	if (!info.hasVsh || !FirmwareVersionSupportsVSH(info.version)) {
+		return Path();
+	}
+	return InstalledFirmwareFile("vsh/module/vshmain.prx");
+}
+
+const char *const VSH_DISC_ID = "VSHM00000";
+
+std::string GetVSHTitle(const Path &path, std::string *version) {
+	if (!equalsNoCase(path.GetFilename(), "vshmain.prx")) {
+		return std::string();
+	}
+	// The firmware it's from: flash0:/vsh/module/vshmain.prx has flash0:/vsh/etc/version.txt.
+	InstalledFirmwareInfo info;
+	std::string versionTxt;
+	if (File::ReadTextFileToString(path.NavigateUp().NavigateUp() / "etc/version.txt", &versionTxt)) {
+		ParseVersionTxt(versionTxt, &info);
+	}
+	if (version) {
+		*version = info.version;
+	}
+	return info.version.empty() ? std::string("XMB") : "XMB " + info.version;
 }
 
 std::string BundledUpdateInfo::Describe() const {
@@ -1467,7 +1630,10 @@ static std::string ReadUpdaterVersionFromArchiveHeader() {
 }
 
 bool MountedDiscHasUpdater() {
-	return pspFileSystem.GetFileInfo(std::string("disc0:/") + UPDATE_PSAR_SUFFIX).exists;
+	// Plenty of discs keep the updater's files with nothing in them: UMD Video discs ship a 0-byte
+	// DATA.BIN next to a real PARAM.SFO, PSN releases zero-fill it. Only an actual archive counts.
+	std::vector<u8> head;
+	return ReadHeadFromMountedDisc(UPDATE_PSAR_SUFFIX, 4, &head) && head.size() == 4 && ReadU32(head.data()) == PSAR_MAGIC;
 }
 
 std::string ReadMountedDiscUpdaterVersion() {
@@ -1482,6 +1648,16 @@ std::string ReadMountedDiscUpdaterVersion() {
 	return ReadUpdaterVersionFromArchiveHeader();
 }
 
+// Keeps Android's media scanner out of the firmware.
+static void CreateNoMediaFile(const Path &dir) {
+#if PPSSPP_PLATFORM(ANDROID)
+	const Path noMedia = dir / ".nomedia";
+	if (!File::Exists(noMedia) && !File::CreateEmptyFile(noMedia)) {
+		WARN_LOG(Log::Loader, "Couldn't create %s", noMedia.c_str());
+	}
+#endif
+}
+
 bool UnpackUpdaterFromMountedDisc(const Path &outputDir, const PSARUnpackOptions &options, PSARUnpackStats *stats, std::string *error) {
 	std::string localError;
 	if (!error) {
@@ -1494,13 +1670,13 @@ bool UnpackUpdaterFromMountedDisc(const Path &outputDir, const PSARUnpackOptions
 		return false;
 	}
 
-	// Write a nomedia file to avoid Android indexing the files.
-#if PPSSPP_PLATFORM(ANDROID)
-	File::CreateEmptyFile(outputDir / ".nomedia");
-#endif
-
 	INFO_LOG(Log::Loader, "Found a %d byte updater on the mounted disc", (int)psar.size());
-	return UnpackPSAR(psar.data(), psar.size(), outputDir, options, stats, error);
+	if (!UnpackPSAR(psar.data(), psar.size(), outputDir, options, stats, error)) {
+		return false;
+	}
+	// After the unpack, which creates outputDir.
+	CreateNoMediaFile(outputDir);
+	return true;
 }
 
 bool UnpackUpdater(const Path &filename, const Path &outputDir, const PSARUnpackOptions &options, PSARUnpackStats *stats, std::string *error) {
@@ -1610,6 +1786,19 @@ bool InstallFirmware(const Path &updater, const Path &nandRoot, const PSARUnpack
 	if (ok) {
 		ok = SwapStagingIntoPlace(nandRoot, staging, error);
 	}
+	if (ok) {
+		// Whichever way the firmware came, and also into a NAND that was set up without one.
+		CreateNoMediaFile(nandRoot);
+
+		// The shell refuses to install a theme without this directory, and the updater's archive
+		// doesn't have it (6.61's has nothing under flash1), so the real updater must create it.
+		const Path themeDir = nandRoot / "flash1/vsh/theme";
+		if (!File::CreateFullPath(themeDir)) {
+			WARN_LOG(Log::Loader, "Couldn't create %s", themeDir.c_str());
+		}
+
+		g_Config.iSceRegCategoryVersion = SceRegCategoryVersionAfterInstall(g_Config.iSceRegCategoryVersion, SceRegCategoryVersionForFirmware(stats->firmwareVersion));
+	}
 
 	// Whether it worked or not, don't leave the staging copy behind.
 	if (File::Exists(staging) && !File::DeleteDirRecursively(staging)) {
@@ -1637,11 +1826,6 @@ bool AutoInstallFirmwareFromDisc() {
 	}
 
 	const Path nandRoot = GetSysDirectory(DIRECTORY_NAND);
-
-	// Write a nomedia file to avoid Android indexing the files.
-#if PPSSPP_PLATFORM(ANDROID)
-	File::CreateEmptyFile(nandRoot / ".nomedia");
-#endif
 
 	InstalledFirmwareInfo installed;
 	ReadInstalledFirmwareInfo(nandRoot, &installed, false);

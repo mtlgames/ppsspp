@@ -333,6 +333,7 @@ public:
 	void SetTargetSize(int w, int h) override {
 		DrawContext::SetTargetSize(w, h);
 		renderManager_.Resize(w, h);
+		primarySwapchain_->SetSize(w, h);
 	}
 
 	const DeviceCaps &GetDeviceCaps() const override {
@@ -573,7 +574,7 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 	caps_.dualSourceBlend = gl_extensions.ARB_blend_func_extended || gl_extensions.EXT_blend_func_extended;
 	caps_.anisoSupported = gl_extensions.EXT_texture_filter_anisotropic;
 	caps_.framebufferCopySupported = gl_extensions.OES_copy_image || gl_extensions.NV_copy_image || gl_extensions.EXT_copy_image || gl_extensions.ARB_copy_image;
-	caps_.framebufferBlitSupported = gl_extensions.NV_framebuffer_blit || gl_extensions.ARB_framebuffer_object || gl_extensions.GLES3;
+	caps_.framebufferBlitSupported = gl_extensions.blitFramebuffer || gl_extensions.NV_framebuffer_blit;
 	caps_.framebufferDepthBlitSupported = caps_.framebufferBlitSupported;
 	caps_.framebufferStencilBlitSupported = caps_.framebufferBlitSupported;
 	caps_.depthClampSupported = gl_extensions.ARB_depth_clamp || gl_extensions.EXT_depth_clamp;
@@ -665,6 +666,15 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 		if (gl_extensions.modelNumber < 600 && System_GetPropertyInt(SYSPROP_SYSTEMVERSION) >= 26)
 			bugs_.Infest(Bugs::ADRENO_RESOURCE_DEADLOCK);
 #endif
+		// Depth copied by drawing it from a depth texture comes out slightly off, even with highp everywhere, so a
+		// later EQUAL test against it fails. Colin McRae Rally lost the shading it multiplies onto its ground. Seen
+		// on Adreno 630 and 506. A depth blit is exact.
+		bugs_.Infest(Bugs::RASTER_DEPTH_COPY_INEXACT);
+	}
+
+	if (caps_.vendor == GPUVendor::VENDOR_ARM) {
+		// The same on Mali-G57: Silent Hill: Origins lost its flashlight shadows.
+		bugs_.Infest(Bugs::RASTER_DEPTH_COPY_INEXACT);
 	}
 
 #if PPSSPP_PLATFORM(IOS)
@@ -745,7 +755,10 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 	}
 
 	// NOTE: We only support framebuffer fetch on ES3 due to past issues..
-	if (gl_extensions.IsGLES && gl_extensions.GLES3) {
+	// Adreno 5xx (seen on a 506, driver V@145) can fetch black instead of what an earlier draw in the same pass
+	// wrote there, so it gets framebuffer copies instead.
+	bool brokenFramebufferFetch = caps_.vendor == GPUVendor::VENDOR_QUALCOMM && gl_extensions.modelNumber < 600;
+	if (gl_extensions.IsGLES && gl_extensions.GLES3 && !brokenFramebufferFetch) {
 		caps_.framebufferFetchSupported = (gl_extensions.EXT_shader_framebuffer_fetch || gl_extensions.ARM_shader_framebuffer_fetch);
 
 		if (gl_extensions.EXT_shader_framebuffer_fetch) {
@@ -1047,6 +1060,7 @@ static void LogReadPixelsError(GLenum error) {
 #endif
 
 bool OpenGLContext::CopyFramebufferToMemory(Framebuffer *src, Aspect channelBits, int x, int y, int w, int h, Draw::DataFormat dataFormat, void *pixels, int pixelStride, ReadbackMode mode, const char *tag) {
+	src = PrimaryToNull(src);
 	if (gl_extensions.IsGLES && (channelBits & Aspect::COLOR_BIT) == 0) {
 		// Can't readback depth or stencil on GLES.
 		return false;
@@ -1584,6 +1598,7 @@ Framebuffer *OpenGLContext::CreateFramebuffer(const FramebufferDesc &desc) {
 }
 
 void OpenGLContext::BindFramebufferAsRenderTarget(Framebuffer *fbo, const RenderPassInfo &rp, const char *tag) {
+	fbo = PrimaryToNull(fbo);
 	OpenGLFramebuffer *fb = (OpenGLFramebuffer *)fbo;
 	GLRRenderPassAction color = (GLRRenderPassAction)rp.color;
 	GLRRenderPassAction depth = (GLRRenderPassAction)rp.depth;
@@ -1663,6 +1678,7 @@ void OpenGLContext::BindFramebufferAsTexture(Framebuffer *fbo, int binding, Aspe
 }
 
 void OpenGLContext::GetFramebufferDimensions(Framebuffer *fbo, int *w, int *h) {
+	fbo = PrimaryToNull(fbo);
 	OpenGLFramebuffer *fb = (OpenGLFramebuffer *)fbo;
 	if (fb) {
 		*w = fb->Width();

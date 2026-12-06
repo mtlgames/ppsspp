@@ -360,7 +360,8 @@ const ShaderLanguage languages[] = {
 };
 const int numLanguages = ARRAY_SIZE(languages);
 
-bool TestVertexShaders() {
+// vr: GPU_USE_VIRTUAL_REALITY is set, which only Vulkan uses.
+bool TestVertexShaders(bool vr) {
 	char *buffer[numLanguages];
 
 	for (int i = 0; i < numLanguages; i++) {
@@ -393,6 +394,10 @@ bool TestVertexShaders() {
 		std::string genErrorString[numLanguages];
 
 		for (int j = 0; j < numLanguages; j++) {
+			if (vr && languages[j] != ShaderLanguage::GLSL_VULKAN) {
+				buffer[j][0] = '\0';
+				continue;
+			}
 			generateSuccess[j] = GenerateVShader(id, buffer[j], languages[j], bugs, &genErrorString[j]);
 			if (!genErrorString[j].empty()) {
 				if (g_testLog) {
@@ -459,6 +464,10 @@ bool TestFragmentShaders() {
 
 		// bits we don't need to test because they are irrelevant on d3d11
 		id.SetBit(FS_BIT_NO_DEPTH_CANNOT_DISCARD_STENCIL, false);
+		// CLUT8 depal always comes with the shader texture clamp, which it gets the texture size from.
+		if ((ShaderDepalMode)id.Bits(FS_BIT_SHADER_DEPAL_MODE, 2) == ShaderDepalMode::CLUT8) {
+			id.SetBit(FS_BIT_SHADER_TEX_CLAMP);
+		}
 
 		// DX9 disabling:
 		if (static_cast<ReplaceAlphaType>(id.Bits(FS_BIT_STENCIL_TO_ALPHA, 2)) == ReplaceAlphaType::REPLACE_ALPHA_DUALSOURCE)
@@ -538,7 +547,24 @@ bool TestShaderGenerators() {
 		return false;
 	}
 
-	if (!TestVertexShaders()) {
+	if (!TestVertexShaders(false)) {
+		return false;
+	}
+
+	// Again with the VR uniforms and the per-eye view (with VS_BIT_SIMPLE_STEREO on Vulkan).
+	const u32 oldFlags = gstate_c.GetUseFlags();
+	gstate_c.SetUseFlags(oldFlags | GPU_USE_VIRTUAL_REALITY);
+	const bool vrResult = TestVertexShaders(true);
+	gstate_c.SetUseFlags(oldFlags);
+	if (!vrResult) {
+		return false;
+	}
+
+	// Again with screen-linear colors (ScreenLinearColors in compat.ini), which changes the varyings.
+	gstate_c.SetUseFlags(oldFlags | GPU_USE_SCREEN_LINEAR_COLOR);
+	const bool screenLinearResult = TestFragmentShaders() && TestVertexShaders(false);
+	gstate_c.SetUseFlags(oldFlags);
+	if (!screenLinearResult) {
 		return false;
 	}
 

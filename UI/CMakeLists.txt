@@ -22,6 +22,8 @@ list(APPEND UISource
 	ImDebugger/ImStructViewer.h
 	ImDebugger/ImJitViewer.cpp
 	ImDebugger/ImJitViewer.h
+	ImDebugger/ImProfiler.cpp
+	ImDebugger/ImProfiler.h
 	DiscordIntegration.cpp
 	DiscordIntegration.h
 	NativeApp.cpp
@@ -29,6 +31,10 @@ list(APPEND UISource
 	AdhocServerScreen.cpp
 	BackgroundAudio.h
 	BackgroundAudio.cpp
+	FirmwareSounds.h
+	FirmwareSounds.cpp
+	GameBootAnimation.h
+	GameBootAnimation.cpp
 	Background.h
 	Background.cpp
 	ChatScreen.h
@@ -43,6 +49,8 @@ list(APPEND UISource
 	DisplayLayoutScreen.h
 	EmuScreen.h
 	EmuScreen.cpp
+	ImposeHome.h
+	ImposeHome.cpp
 	GameInfoCache.h
 	GameInfoCache.cpp
 	IAPScreen.cpp
@@ -51,6 +59,8 @@ list(APPEND UISource
 	MainScreen.cpp
 	GameBrowser.h
 	GameBrowser.cpp
+	GameButton.h
+	GameButton.cpp
 	MiscScreens.h
 	MiscScreens.cpp
 	MiscViews.h
@@ -61,14 +71,27 @@ list(APPEND UISource
 	SimpleDialogScreen.cpp
 	TabbedDialogScreen.h
 	TabbedDialogScreen.cpp
+	SettingsPage.h
+	SettingsPage.cpp
+	Settings/MainSettingsPages.h
+	Settings/GraphicsPage.cpp
+	Settings/ControlsPage.cpp
+	Settings/AudioPage.cpp
+	Settings/NetworkingPage.cpp
+	Settings/GeneralPage.cpp
+	Settings/SystemPage.cpp
+	Settings/ToolsPage.cpp
+	Settings/VRPage.cpp
+	SettingsPagesDialogScreen.h
+	SettingsPagesDialogScreen.cpp
 	GameScreen.h
 	GameScreen.cpp
 	GamePacker.h
 	GamePacker.cpp
 	GameSettingsScreen.h
 	GameSettingsScreen.cpp
-	DeveloperToolsScreen.h
-	DeveloperToolsScreen.cpp
+	DeveloperSettingsPages.h
+	DeveloperSettingsPages.cpp
 	DriverManagerScreen.h
 	DriverManagerScreen.cpp
 	GPUDriverTestScreen.h
@@ -89,6 +112,8 @@ list(APPEND UISource
 	OnScreenDisplay.cpp
 	ControlMappingScreen.h
 	ControlMappingScreen.cpp
+	VisualMappingScreen.h
+	VisualMappingScreen.cpp
 	RemoteISOScreen.h
 	RemoteISOScreen.cpp
 	ReportScreen.h
@@ -116,7 +141,9 @@ list(APPEND UISource
 	JitCompareScreen.h
 	JitCompareScreen.cpp
 	MemStickScreen.h
+	StorageTestScreen.h
 	MemStickScreen.cpp
+	StorageTestScreen.cpp
 	ProfilerDraw.h
 	ProfilerDraw.cpp
 	CustomButtonMappingScreen.h

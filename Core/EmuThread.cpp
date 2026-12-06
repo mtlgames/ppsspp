@@ -79,9 +79,10 @@ static void EmuThreadFunc(GraphicsContext *graphicsContext, Application *applica
 std::thread EmuThread_Start(GraphicsContext *graphicsContext, Application *application, std::function<bool(GraphicsContext *)> frame) {
 	INFO_LOG(Log::System, "EmuTread_Start");
 	_dbg_assert_(g_emuThreadState == EmuThreadState::STOPPED);
-	std::thread emuThread = std::thread(&EmuThreadFunc, graphicsContext, application, frame);
+	// Before the emu thread exists: ThreadStart sets up state that NativeInitGraphics reads (the GL
+	// strings for reporting), and resets the exit flags the emu thread sets.
 	graphicsContext->ThreadStart();
-	return emuThread;
+	return std::thread(&EmuThreadFunc, graphicsContext, application, frame);
 }
 
 // This is useful when the render thread is in control.
@@ -132,7 +133,23 @@ void RunGraphicsLoop(GraphicsContext *graphicsContext, Application *application,
 	if (!graphicsContext->NeedsSeparateEmuThread()) {
 		// The backend spawns its own render thread, so this thread is simply where emulation runs.
 		SetCurrentThreadName("EmuThread");
-		RunMainLoop(graphicsContext, application, frame);
+		if (!IsVREnabled()) {
+			RunMainLoop(graphicsContext, application, frame);
+			return;
+		}
+		// Vulkan VR. The frame begins here, so its view poses are there for the emulator's uniforms,
+		// and the render thread ends it once it's submitted. While the session is idle, nothing runs.
+		RunMainLoop(graphicsContext, application, [&](GraphicsContext *ctx) {
+			while (!StartVRRender()) {
+				if (shouldExit && shouldExit()) {
+					return false;
+				}
+				sleep_ms(16, "vr-session-idle");
+			}
+			const bool result = frame(ctx);
+			UpdateVRInput(g_Config.bHapticFeedback, g_display.dpi_scale_x, g_display.dpi_scale_y);
+			return result;
+		});
 		return;
 	}
 
@@ -147,30 +164,11 @@ void RunGraphicsLoop(GraphicsContext *graphicsContext, Application *application,
 	// is called directly here.
 	std::thread emuThread = EmuThread_Start(graphicsContext, application, frame);
 
-	if (IsVREnabled()) {
-		static bool vrFirstStart = true;
-		EnterVR(vrFirstStart);
-		vrFirstStart = false;
-	}
-
 	// Normally ThreadFrame() returning false is what gets us out of here - the frame callback
 	// decides emulation is done, and the emu thread's NotifyEmuThreadExit then queues the exit.
-	// That isn't enough in VR: while the session is idle we skip ThreadFrame() entirely, and going
-	// to the background is precisely when the session goes idle, so the exit would never be seen
-	// and whoever is waiting to join this thread would wait forever. Hence shouldExit.
 	while (!(shouldExit && shouldExit())) {
-		if (IsVREnabled() && !StartVRRender()) {
-			// The session isn't active, so there's no frame to render into. Nothing to do until it
-			// comes back - wait out a frame rather than spinning on it.
-			sleep_ms(16, "vr-session-idle");
-			continue;
-		}
 		if (!graphicsContext->ThreadFrame()) {
 			break;
-		}
-		if (IsVREnabled()) {
-			UpdateVRInput(g_Config.bHapticFeedback, g_display.dpi_scale_x, g_display.dpi_scale_y);
-			FinishVRRender();
 		}
 	}
 

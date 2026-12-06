@@ -345,6 +345,17 @@ static const u32 g_key_INDEXDAT1xx[] = {
 		0xA34D8C80, 0x962B235D, 0x3E420548, 0x09CF9FFE, 0xD4883F5C, 0xD90E9CB5,
 		0x00AEF4E9, 0xF0886DE9, 0x62A58A5B, 0x52A55546, 0x971941B5, 0xF5B79FAC};
 
+// The blocks inside the 1.00 updater's DATA.PSAR (a version 1 archive) carry this tag. Stored raw,
+// as in 1.50's mesg_led.prx, which keeps its tags and keys in a table: this one follows tag
+// 0x06000000 at 0x2028 of the decrypted module.
+static const u32 g_keyUPDATER_PSAR_100[] = {
+		0x8C121584, 0x80D783A8, 0xDB881EEF, 0x239661BC, 0xFC88F32B, 0xDEB53FE5,
+		0x6BA05A98, 0xDB550ADE, 0x3644F8F2, 0x5594D1EB, 0x933E394A, 0x02E33D7C,
+		0xF5E78812, 0xEBC1F0F8, 0xC68D1B25, 0x442B1EB8, 0x7E6AB7A5, 0x924639D0,
+		0x07DE716D, 0x102FB897, 0x53DDBA18, 0x982B07C6, 0x0D748A24, 0xFE5D645C,
+		0x4367E78E, 0xA1B39693, 0x12ECA8A1, 0x4458FBC4, 0x9C0A55FC, 0xFA37301E,
+		0x03D32454, 0x31BD92E2, 0xF7EA0323, 0x09DE73E7, 0x7983B33B, 0x0E8517DA};
+
 // The blocks inside an official updater's DATA.PSAR carry this tag. See Core/Util/PSARUnpack.cpp.
 static const u32 g_keyUPDATER_PSAR[] = {
 		0x77B757DE, 0xEE62DD17, 0x5D03787B, 0x59CA8644, 0x93F68D20, 0x21819328,
@@ -364,6 +375,8 @@ static const u8 keys_9DC14891_28x[] = {0xC3, 0x1A, 0x78, 0xC5, 0xF5, 0xBE, 0xC6,
 static const u8 keys_9DC14891_30x[] = {0x96, 0x86, 0xDD, 0x78, 0x87, 0xA7, 0x2B, 0xD9, 0xDD, 0xC6, 0x6C, 0x4F, 0x89, 0xFB, 0xD4, 0xD7};
 static const u8 keys_9DC14891_31x[] = {0x27, 0xE1, 0x31, 0xF5, 0xF7, 0x9B, 0xE7, 0x88, 0xD6, 0x8D, 0x7C, 0x0D, 0x99, 0x73, 0xA1, 0x8F};
 static const u8 keys_9DC14891_35x[] = {0x6B, 0x3F, 0x91, 0x58, 0xED, 0x40, 0x68, 0x54, 0x93, 0xD6, 0x45, 0x3F, 0x2C, 0xD4, 0x23, 0x43};
+// From 3.60's mesg_led_02g.prx, where it follows its tag at 0x5EC8 of the decrypted module.
+static const u8 keys_9DC14891_36x[] = {0xF2, 0x91, 0x4E, 0xFA, 0x4A, 0x51, 0x97, 0x7E, 0x99, 0x31, 0x32, 0x4A, 0x18, 0xAF, 0x84, 0xEC};
 static const u8 keys_9DC14891_50x_01g[] = {0xF8, 0x15, 0xCC, 0x79, 0x10, 0x89, 0x16, 0xD6, 0x25, 0x11, 0x00, 0xEB, 0x6B, 0xB1, 0x13, 0xE2};
 static const u8 keys_9DC14891_50x_02g[] = {0x1A, 0x26, 0xFD, 0x16, 0x32, 0x0E, 0x71, 0xD0, 0xDC, 0xD1, 0x3C, 0xE5, 0x53, 0xD5, 0x44, 0x99};
 static const u8 keys_9DC14891_50x_03g[] = {0x20, 0xDC, 0xEF, 0xB8, 0x0A, 0x8D, 0x43, 0x27, 0x68, 0xB9, 0xF9, 0x11, 0x38, 0x94, 0x84, 0x28};
@@ -403,7 +416,8 @@ static const TAG_INFO g_tagInfo[] =
 	{ 0x207BBF2F, g_keyUNK1, 0x5A, 0x5A },
 	{ 0x09000000, g_key_GAMESHARE1xx, 0x4C },
 	{ 0xBB67C59F, g_key_GAMESHARE2xx, 0x5E, 0x5E },
-	{ 0x0E000000, g_keyUPDATER_PSAR, 0x51, 0x00, true }
+	{ 0x0E000000, g_keyUPDATER_PSAR, 0x51, 0x00, true },
+	{ 0x06000000, g_keyUPDATER_PSAR_100, 0x49, 0x00, true },
 };
 
 static const TAG_INFO *GetTagInfo(u32 tagFind)
@@ -435,6 +449,7 @@ static const TAG_INFO2 g_tagInfo2[] =
 	{ 0x0B2B06F0, keys_9DC14891_30x, 0x5C },
 	{ 0x0B2B08F0, keys_9DC14891_31x, 0x5C },
 	{ 0x0B2B0AF0, keys_9DC14891_35x, 0x5C },
+	{ 0x0B2B10F0, keys_9DC14891_36x, 0x5C },
 	{ 0x0B2B0BF0, keys_9DC14891_50x_01g, 0x5C },
 	{ 0x0B2B11F0, keys_9DC14891_50x_02g, 0x5C },
 	{ 0x0B2B1EF0, keys_9DC14891_50x_03g, 0x5C },
@@ -908,7 +923,7 @@ static bool KirkOutputFits(const KIRK_CMD1_ECDSA_HEADER *header, u32 size) {
 }
 
 static int pspDecryptType0(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size) {
-	DEBUG_LOG(Log::Loader, "Decrypting tag %02X", (u32)*(u32_le *)&inbuf[0xD0]);
+	DEBUG_LOG(Log::Loader, "Decrypting tag %02X (type 0)", (u32)*(u32_le *)&inbuf[0xD0]);
 	const auto decryptSize = *(s32_le*)&inbuf[0xB0];
 	const auto pti = GetTagInfo((u32)*(u32_le *)&inbuf[0xD0]);
 
@@ -957,7 +972,7 @@ static int pspDecryptType0(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	memcpy(reinterpret_cast<u8*>(header)+sizeof(KIRK_CMD1_HEADER), type0.prxHeader, sizeof(type0.prxHeader));
 	decryptKirkHeaderType0(reinterpret_cast<u8*>(header), type0.kirkBlock, xorbuf, pti->code);
 
-	if (!KirkOutputFits(header, size))
+	if (!KirkOutputFits(header, size - offset))
 	{
 		return -5;
 	}
@@ -970,9 +985,8 @@ static int pspDecryptType0(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	return decryptSize;
 }
 
-static int pspDecryptType1(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size)
-{
-	INFO_LOG(Log::Loader, "Decrypting tag %02X", (u32)*(u32_le *)&inbuf[0xD0]);
+static int pspDecryptType1(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size) {
+	DEBUG_LOG(Log::Loader, "Decrypting tag %02X (type 1)", (u32)*(u32_le *)&inbuf[0xD0]);
 	const auto decryptSize = *(s32_le*)&inbuf[0xB0];
 	const auto pti = GetTagInfo((u32)*(u32_le *)&inbuf[0xD0]);
 
@@ -1017,7 +1031,7 @@ static int pspDecryptType1(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	memcpy(reinterpret_cast<u8*>(header)+sizeof(KIRK_CMD1_HEADER), type1.prxHeader, sizeof(type1.prxHeader));
 	decryptKirkHeaderType0(reinterpret_cast<u8*>(header), type1.kirkBlock, xorbuf, pti->code);
 
-	if (!KirkOutputFits(header, size))
+	if (!KirkOutputFits(header, size - offset))
 	{
 		return -5;
 	}
@@ -1030,9 +1044,8 @@ static int pspDecryptType1(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	return decryptSize;
 }
 
-static int pspDecryptType2(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size)
-{
-	INFO_LOG(Log::Loader, "Decrypting tag %02X", (u32)*(u32_le *)&inbuf[0xD0]);
+static int pspDecryptType2(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size) {
+	DEBUG_LOG(Log::Loader, "Decrypting tag %02X (type 2)", (u32)*(u32_le *)&inbuf[0xD0]);
 	const auto decryptSize = *(s32_le*)&inbuf[0xB0];
 	const auto pti = GetTagInfo2((u32)*(u32_le *)&inbuf[0xD0]);
 
@@ -1086,7 +1099,7 @@ static int pspDecryptType2(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	decryptKirkHeader(reinterpret_cast<u8*>(header), type2.kirkHeader, xorbuf.cbegin()+0x10, pti->code);
 	header->mode = 1;
 
-	if (!KirkOutputFits(header, size))
+	if (!KirkOutputFits(header, size - offset))
 	{
 		return -5;
 	}
@@ -1137,7 +1150,7 @@ static int pspFinishType5(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size
 	decryptKirkHeader(reinterpret_cast<u8*>(header), type5.kirkHeader, xorbuf.cbegin()+0x10, code);
 	header->mode = 1;
 
-	if (!KirkOutputFits(header, size))
+	if (!KirkOutputFits(header, size - offset))
 	{
 		return -5;
 	}
@@ -1150,9 +1163,8 @@ static int pspFinishType5(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size
 	return decryptSize;
 }
 
-static int pspDecryptType5(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed)
-	{
-	INFO_LOG(Log::Loader, "Decrypting tag %02X", (u32)*(u32_le *)&inbuf[0xD0]);
+static int pspDecryptType5(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed) {
+	DEBUG_LOG(Log::Loader, "Decrypting tag %02X (type 5)", (u32)*(u32_le *)&inbuf[0xD0]);
 	const auto pti = GetTagInfo2((u32)*(u32_le *)&inbuf[0xD0]);
 
 	if (!pti)
@@ -1191,7 +1203,7 @@ static int pspDecryptType3(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	{
 		return -1;
 	}
-	INFO_LOG(Log::Loader, "Decrypting tag %08X", (u32)*(u32_le *)&inbuf[0xD0]);
+	DEBUG_LOG(Log::Loader, "Decrypting tag %08X (type 3)", (u32)*(u32_le *)&inbuf[0xD0]);
 
 	auto xorbuf = expandSeed(pti->key, pti->code, secureId);
 	PRXType5 type5(inbuf);
@@ -1206,7 +1218,7 @@ static int pspDecryptType3(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 
 static int pspDecryptType6(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size)
 {
-	INFO_LOG(Log::Loader, "Decrypting tag %02X", (u32)*(u32_le *)&inbuf[0xD0]);
+	DEBUG_LOG(Log::Loader, "Decrypting tag %02X (type 6)", (u32)*(u32_le *)&inbuf[0xD0]);
 	const auto decryptSize = *(s32_le*)&inbuf[0xB0];
 	const auto pti = GetTagInfo2((u32)*(u32_le *)&inbuf[0xD0]);
 
@@ -1263,7 +1275,7 @@ static int pspDecryptType6(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	header->mode = 1;
 	header->ecdsa_hash = 1;
 
-	if (!KirkOutputFits(header, size))
+	if (!KirkOutputFits(header, size - offset))
 	{
 		return -5;
 	}
@@ -1282,7 +1294,7 @@ static int pspDecryptType6(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 // type 6 writes its tail there.
 static int pspDecryptType9(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size)
 {
-	INFO_LOG(Log::Loader, "Decrypting tag %02X", (u32)*(u32_le *)&inbuf[0xD0]);
+	DEBUG_LOG(Log::Loader, "Decrypting tag %02X (type 9)", (u32)*(u32_le *)&inbuf[0xD0]);
 	const auto decryptSize = *(s32_le*)&inbuf[0xB0];
 	const auto pti = GetTagInfo2((u32)*(u32_le *)&inbuf[0xD0]);
 
@@ -1340,7 +1352,7 @@ static int pspDecryptType9(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	// branch only writes the mode word and zeroes the rest of that region.
 	header->ecdsa_hash = 0;
 
-	if (!KirkOutputFits(header, size))
+	if (!KirkOutputFits(header, size - offset))
 	{
 		return -5;
 	}
@@ -1353,7 +1365,86 @@ static int pspDecryptType9(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 siz
 	return decryptSize;
 }
 
-int pspDecryptPRX(const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed, const u32 *fuseId)
+////////// Signcheck //////////
+
+// When the firmware writes a module to flash0 (the updater, or a CFW installer such as ARK-4 or
+// PRO-C flashing modules on a real PSP), it "signchecks" it first: the 0xD0 bytes of key data
+// at 0x80..0x150 are XORed, encrypted with KIRK command 5 and XORed again, and memlmd undoes that
+// before decrypting. Command 5 uses the per-console key, so a signchecked module only opens with
+// the Fuse ID of the PSP it was flashed on, and a NAND dumped from a real PSP has its modules in
+// this form - while the same modules unpacked from an updater PSAR don't. Everything from 0x150 on
+// is untouched. Keys and layout from psardumper (Dark_AleX, Davee, Proxima), via John Kelley's
+// pspdecrypt.
+static const u8 g_signcheckKeys0[0x10] = {
+	0x71, 0xF6, 0xA8, 0x31, 0x1E, 0xE0, 0xFF, 0x1E, 0x50, 0xBA, 0x6C, 0xD2, 0x98, 0x2D, 0xD6, 0x2D,
+};
+static const u8 g_signcheckKeys1[0x10] = {
+	0xAA, 0x85, 0x4D, 0xB0, 0xFF, 0xCA, 0x47, 0xEB, 0x38, 0x7F, 0xD7, 0xE4, 0x3D, 0x62, 0xB0, 0x10,
+};
+
+// Reverses the signcheck on a 0x150-byte ~PSP header in place.
+static bool UnsignCheckHeader(KirkState *kirk, u8 *header) {
+	u8 enc[sizeof(KIRK_AES128CBC_HEADER) + 0xD0];
+	KIRK_AES128CBC_HEADER *aes = reinterpret_cast<KIRK_AES128CBC_HEADER *>(enc);
+	u8 *data = enc + sizeof(KIRK_AES128CBC_HEADER);
+	aes->mode = KIRK_MODE_DECRYPT_CBC;
+	aes->unk_4 = 0;
+	aes->unk_8 = 0;
+	aes->keyseed = 0x100;
+	aes->data_size = 0xD0;
+	for (int i = 0; i < 0xD0; i++) {
+		data[i] = header[0x80 + i] ^ g_signcheckKeys1[i & 0xF];
+	}
+	// Command 8 writes its output from the start of the buffer, over the KIRK header.
+	if (kirk_sceUtilsBufferCopyWithRange(kirk, enc, sizeof(enc), enc, sizeof(enc), KIRK_CMD_DECRYPT_IV_FUSE) != 0) {
+		return false;
+	}
+	for (int i = 0; i < 0xD0; i++) {
+		enc[i] ^= g_signcheckKeys0[i & 0xF];
+	}
+	memcpy(header + 0x80, enc + 0x40, 0x90);
+	memcpy(header + 0x110, enc, 0x40);
+	return true;
+}
+
+bool pspSignCheckHeader(u8 *header, const u32 *fuseId) {
+	KirkState kirk{};
+	kirk_init2(&kirk, (u8 *)"PrxDecrypter", 12, fuseId[0], fuseId[1]);
+	u8 enc[sizeof(KIRK_AES128CBC_HEADER) + 0xD0];
+	KIRK_AES128CBC_HEADER *aes = reinterpret_cast<KIRK_AES128CBC_HEADER *>(enc);
+	u8 *data = enc + sizeof(KIRK_AES128CBC_HEADER);
+	aes->mode = KIRK_MODE_ENCRYPT_CBC;
+	aes->unk_4 = 0;
+	aes->unk_8 = 0;
+	aes->keyseed = 0x100;
+	aes->data_size = 0xD0;
+	memcpy(data, header + 0x110, 0x40);
+	memcpy(data + 0x40, header + 0x80, 0x90);
+	for (int i = 0; i < 0xD0; i++) {
+		data[i] ^= g_signcheckKeys0[i & 0xF];
+	}
+	if (kirk_sceUtilsBufferCopyWithRange(&kirk, enc, sizeof(enc), enc, sizeof(enc), KIRK_CMD_ENCRYPT_IV_FUSE) != 0) {
+		return false;
+	}
+	for (int i = 0; i < 0xD0; i++) {
+		header[0x80 + i] = data[i] ^ g_signcheckKeys1[i & 0xF];
+	}
+	return true;
+}
+
+bool pspLooksSignChecked(const u8 *header) {
+	// A signchecked header is noise from 0x80 on, so its tag is one we don't know and the area
+	// every unsigned type leaves zero (0xD4..0x104 - type 9 keeps a signature after that) isn't.
+	const u32 tag = (u32)*(const u32_le *)&header[0xD0];
+	if (GetTagInfo(tag) || GetTagInfo2(tag)) {
+		return false;
+	}
+	return std::any_of(header + 0xD4, header + 0x104, [](u8 x) { return x != 0; });
+}
+
+static int pspDecryptPRXUnsigned(KirkState *kirk, const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed);
+
+static int pspDecryptPRXAnyType(const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed, const u32 *fuseId)
 {
 	// Every type below reads the tag at 0xD0, the size at 0xB0 and key data as far as 0x150, and
 	// writes a KIRK header into outbuf at a fixed offset derived from sizeof(PSP_Header). Without
@@ -1371,6 +1462,36 @@ int pspDecryptPRX(const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed, const u
 	} else {
 		kirk_init(&kirk);
 	}
+
+	// Keep the header: some callers decrypt in place, and a type that gets far enough writes
+	// a KIRK header over it before failing.
+	u8 header[sizeof(PSP_Header)];
+	memcpy(header, inbuf, sizeof(header));
+
+	int res = pspDecryptPRXUnsigned(&kirk, inbuf, outbuf, size, seed);
+	if (res >= 0 || !fuseId || !pspLooksSignChecked(header)) {
+		return res;
+	}
+
+	// Flashed on a real PSP - undo the signcheck with its Fuse ID and try again.
+	std::vector<u8> unsigned_(size);
+	memcpy(unsigned_.data(), header, sizeof(header));
+	memcpy(unsigned_.data() + sizeof(header), inbuf + sizeof(header), size - sizeof(header));
+	if (!UnsignCheckHeader(&kirk, unsigned_.data())) {
+		return res;
+	}
+	const int unsignedRes = pspDecryptPRXUnsigned(&kirk, unsigned_.data(), outbuf, size, seed);
+	if (unsignedRes >= 0) {
+		INFO_LOG(Log::Loader, "Decrypted a signchecked PRX using the Fuse ID");
+		return unsignedRes;
+	}
+	WARN_LOG(Log::Loader, "PRX looks signchecked, but doesn't decrypt with the configured Fuse ID");
+	return res;
+}
+
+static int pspDecryptPRXUnsigned(KirkState *kirk_, const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed)
+{
+	KirkState &kirk = *kirk_;
 
 	// Type 3 tags are only ever type 3, and the others would fail on its header anyway.
 	const TAG_INFO2 *pti = GetTagInfo2((u32)*(u32_le *)&inbuf[0xD0]);
@@ -1409,6 +1530,17 @@ int pspDecryptPRX(const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed, const u
 	// Last, because its header check is a subset of type 6's - a genuine type 6 PRX would pass it
 	// and then fail on the hash, so trying it earlier would shadow the real answer.
 	return pspDecryptType9(&kirk, inbuf, outbuf, size);
+}
+
+int pspDecryptPRX(const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed, const u32 *fuseId)
+{
+	const int res = pspDecryptPRXAnyType(inbuf, outbuf, size, seed, fuseId);
+	// The decrypted size comes from the header, and callers size their reads of outbuf by it.
+	if (res > 0 && (u32)res > size) {
+		ERROR_LOG(Log::Loader, "PRX claims a decrypted size of %d, larger than its %d bytes", res, (int)size);
+		return -1;
+	}
+	return res;
 }
 
 bool pspUnwrapDNASPGD(std::vector<u8> &data, const u8 *secureId, const u32 *fuseId)

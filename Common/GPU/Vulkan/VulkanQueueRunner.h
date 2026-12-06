@@ -49,7 +49,7 @@ enum class PipelineFlags : u8 {
 	USES_DEPTH_STENCIL = (1 << 2),  // Reads or writes the depth or stencil buffers.
 	// Note: (1 << 3) is free, it used to be USES_GEOMETRY_SHADER.
 	USES_MULTIVIEW = (1 << 4),  // Inherited from the render pass it was created with.
-	USES_DISCARD = (1 << 5),
+	WANTS_SAMPLE_SHADING = (1 << 5),  // Shade per sample with MSAA. Set for draws that can discard.
 	USES_FLAT_SHADING = (1 << 6),
 };
 ENUM_CLASS_BITOPS(PipelineFlags);
@@ -69,6 +69,9 @@ struct VkRenderData {
 			VkDeviceSize voffset;
 			uint32_t count;
 			uint32_t offset;
+			// For the second vertex stream, if any.
+			VkBuffer vbuffer1;
+			uint32_t voffset1;
 		} draw;
 		struct {
 			uint32_t descSetIndex;
@@ -80,6 +83,9 @@ struct VkRenderData {
 			uint32_t voffset;
 			uint32_t ioffset;
 			uint32_t count;
+			// For the second vertex stream, if any.
+			VkBuffer vbuffer1;
+			uint32_t voffset1;
 		} drawIndexed;
 		struct {
 			uint32_t clearColor;
@@ -150,6 +156,8 @@ struct VKRStep {
 	union {
 		struct {
 			VKRFramebuffer *framebuffer;
+			// With no framebuffer: an additional swapchain, or nullptr for the main one.
+			VKRSwapchain *swapchain;
 			VKRRenderPassLoadAction colorLoad;
 			VKRRenderPassLoadAction depthLoad;
 			VKRRenderPassLoadAction stencilLoad;
@@ -271,6 +279,9 @@ public:
 
 	bool InitBackbufferFramebuffers(int width, int height, FrameDataShared &frameDataShared);
 	bool InitDepthStencilBuffer(VkCommandBuffer cmd, VulkanBarrierBatch *barriers);  // Used for non-buffered rendering.
+	// For additional swapchains too. The depth image is transitioned by the barriers.
+	VkFramebuffer CreateBackbufferFramebuffer(VkImageView colorView, VkImageView depthView, int width, int height);
+	bool CreateDepthStencilImage(int width, int height, int layers, VkImage *image, VmaAllocation *alloc, VkImageView *view, VulkanBarrierBatch *barriers, const char *tag);
 private:
 
 	VKRRenderPass *PerformBindFramebufferAsRenderTarget(const VKRStep &pass, VkCommandBuffer cmd);

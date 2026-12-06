@@ -387,13 +387,21 @@ add_library(Core STATIC
 	HLE/PSPThreadContext.h
 	HLE/KUBridge.h
 	HLE/KUBridge.cpp
+	HLE/SystemCtrl.h
+	HLE/SystemCtrl.cpp
+	HLE/sceSysreg.h
+	HLE/sceSysreg.cpp
 	HLE/Plugins.h
 	HLE/Plugins.cpp
+	HLE/PopsBoot.cpp
+	HLE/PopsBoot.h
 	HLE/ThreadQueueList.h
 	HLE/__sceAudio.cpp
 	HLE/__sceAudio.h
 	HLE/sceAdler.cpp
 	HLE/sceAdler.h
+	HLE/sceAmctrl.cpp
+	HLE/sceAmctrl.h
 	HLE/AtracBase.h
 	HLE/AtracCtx.cpp
 	HLE/AtracCtx.h
@@ -495,6 +503,10 @@ add_library(Core STATIC
 	HLE/sceNetApctl.h
 	HLE/sceNetResolver.cpp
 	HLE/sceNetResolver.h
+	HLE/AdhocTransport.h
+	HLE/AdhocTransportP2P.cpp
+	HLE/AdhocTransportRelay.cpp
+	HLE/AdhocTransportNetSim.cpp
 	HLE/proAdhoc.h
 	HLE/proAdhoc.cpp
 	HLE/proAdhocServer.h
@@ -578,6 +590,12 @@ add_library(Core STATIC
 	HW/Display.h
 	HW/GpioMMIO.cpp
 	HW/GpioMMIO.h
+	HW/MeMMIO.cpp
+	HW/MeMMIO.h
+	HW/MMIO.cpp
+	HW/MMIO.h
+	HW/PopsMMIO.cpp
+	HW/PopsMMIO.h
 	HW/AvcDecoder.cpp
 	HW/AvcDecoder.h
 	HW/MediaEngine.cpp
@@ -600,6 +618,8 @@ add_library(Core STATIC
 	FileLoaders/HTTPFileLoader.h
 	FileLoaders/LocalFileLoader.cpp
 	FileLoaders/LocalFileLoader.h
+	FileLoaders/PS1EbootFileLoader.cpp
+	FileLoaders/PS1EbootFileLoader.h
 	FileLoaders/RamCachingFileLoader.cpp
 	FileLoaders/RamCachingFileLoader.h
 	FileLoaders/RetryingFileLoader.cpp
@@ -632,6 +652,8 @@ add_library(Core STATIC
 	MIPS/MIPSVFPUUtils.h
 	MIPS/MIPSTracer.cpp
 	MIPS/MIPSTracer.h
+	MIPS/MeCore.cpp
+	MIPS/MeCore.h
 	MIPS/JitCommon/JitCommon.cpp
 	MIPS/JitCommon/JitCommon.h
 	MIPS/JitCommon/JitProfiler.cpp
@@ -668,7 +690,9 @@ add_library(Core STATIC
 	Util/AudioFormat.cpp
 	Util/AudioFormat.h
 	Util/MemStick.cpp
+	Util/StorageTest.cpp
 	Util/MemStick.h
+	Util/StorageTest.h
 	Util/GameDB.cpp
 	Util/GameDB.h
 	Util/PathUtil.cpp
@@ -716,7 +740,7 @@ endif()
 list(APPEND CoreExtraLibs armips)
 
 target_link_libraries(Core GPU Common chdr kirk cityhash sfmt19937 xbrz xxhash libdeflate rcheevos at3_standalone lua
-	aemu_postoffice_client ${CoreExtraLibs} ${CMAKE_DL_LIBS})
+	aemu_postoffice_client aemu_postoffice_server ${CoreExtraLibs} ${CMAKE_DL_LIBS})
 
 # Winsock
 if(WIN32)
@@ -740,21 +764,13 @@ if(FFmpeg_FOUND)
 		FFmpeg::avcodec
 		FFmpeg::avformat
 		FFmpeg::avutil
-		FFmpeg::swresample
 		FFmpeg::swscale
 		${ZLIB_LIBRARY}
 	)
 elseif(BUILD_BUNDLED_FFMPEG)
 	target_compile_definitions(Core PRIVATE USE_FFMPEG=1)
 	set_target_properties(Core PROPERTIES NO_SYSTEM_FROM_IMPORTED true)
-	target_link_libraries(Core
-		avcodec
-		avformat
-		avutil
-		swresample
-		swscale
-		${ZLIB_LIBRARY}
-	)
+	target_link_libraries(Core ffmpeg)
 endif()
 
 # Discord integration
@@ -793,7 +809,11 @@ if (WIN32)
 	set(WIN_VERSION_CMD COMMAND ${CMAKE_SOURCE_DIR}/Windows/git-version-gen.cmd PPSSPPWindows)
 endif()
 
+# BYPRODUCTS tells Ninja that this writes git-version.cpp, so it checks the file again after the
+# command has run. Otherwise it only sees the timestamp from before the build, and the object is
+# recompiled a build late, if at all. The file is only rewritten when the version changes.
 add_custom_command(OUTPUT something_that_never_exists
+	BYPRODUCTS ${CMAKE_BINARY_DIR}/git-version.cpp
 	COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
 		-DOUTPUT_DIR=${CMAKE_BINARY_DIR}
 		-P ${CMAKE_SOURCE_DIR}/git-version.cmake

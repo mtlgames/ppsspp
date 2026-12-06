@@ -89,6 +89,10 @@ public:
 
 	// Dispatches the queued-up draws.
 	virtual void Flush() = 0;
+	// Most flushes find nothing queued, so GPUCommon::Flush() asks before making the virtual call.
+	bool HasQueuedDraws() const {
+		return numDrawVerts_ != 0 || alwaysFlush_;
+	}
 
 	// This would seem to be unnecessary now, but is still required for splines/beziers to work in the software backend since SubmitPrim
 	// is different. Should probably refactor that.
@@ -103,8 +107,10 @@ public:
 	bool TestBoundingBox(const void *control_points, const void *inds, int vertexCount, const VertexDecoder *dec, u32 vertType);
 
 	// This is a less accurate version of TestBoundingBox, but faster. Can have more false positives.
-	static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *clipInfoFlags);
-	bool TestBoundingBoxThrough(GEPrimitiveType prim, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, int *bytesRead, ClipInfoFlags *flags);
+	// cpuCullSupported: the backend can take ClipInfoFlags::CpuCull for the draw (see CpuCullSupported()).
+	static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *clipInfoFlags, bool cpuCullSupported = false);
+	// If bounds isn't null, it gets where the draw can write, in the framebuffer's pixels.
+	bool TestBoundingBoxThrough(GEPrimitiveType prim, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, int *bytesRead, ClipInfoFlags *flags, DrawnBounds *bounds);
 	// For a draw too big or complex for TestBoundingBoxFast: the fallbacks it would need on a GPU that lacks
 	// depth clamp or clip distances, assuming the worst, or nothing (not Valid) if none are needed.
 	static ClipInfoFlags UncheckedClipInfoFlags();
@@ -120,7 +126,8 @@ public:
 		}
 	}
 
-	int ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *stall, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, bool isTriangle, ClipInfoFlags clipInfoFlags);
+	// maxVerts: how many vertices fit in valid memory from the current vertex address.
+	int ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *stall, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, bool isTriangle, ClipInfoFlags clipInfoFlags, int maxVerts);
 	bool SubmitPrim(const void *verts, const void *inds, GEPrimitiveType prim, int vertexCount, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, ClipInfoFlags clipInfoFlags);
 	void SkipPrim(GEPrimitiveType prim, int vertexCount, const VertexDecoder *dec, int *bytesRead);
 
@@ -175,19 +182,64 @@ protected:
 	void DecodeVerts(const VertexDecoder *dec, u8 *dest);
 	int DecodeInds();
 
+	// How many vertices software transform turns a prim into, for the prims it expands to quads.
+	static int ExpandedVertexCount(GEPrimitiveType prim, int vertexCount) {
+		switch (prim) {
+		case GE_PRIM_POINTS: return vertexCount * 4;
+		case GE_PRIM_LINES: return (vertexCount / 2) * 4;
+		case GE_PRIM_LINE_STRIP: return vertexCount > 1 ? (vertexCount - 1) * 4 : 0;
+		case GE_PRIM_RECTANGLES: return (vertexCount / 2) * 4;
+		default: return 0;
+		}
+	}
+
 	// Whether an indexed draw can share the previous draw's vertex decode, by widening its index range.
 	bool CanExtendDecode(const void *verts, const void *inds, const VertexDecoder *dec) const {
 		return inds && numDrawVerts_ > decodeVertsCounter_ && drawVerts_[numDrawVerts_ - 1].verts == verts && !dec->skinInDecode;
 	}
 
 	int ComputeNumVertsToDecode() const;
+	// A hardware transformed draw that the CPU clips and culls (ClipInfoFlags::CpuCull), lighting on the CPU what it
+	// clips if needed.
+	struct CpuClip {
+		bool active = false;
+		// The draw has the stream of CPU-lit colors (DecVtxFormat::cpuLit), for the shader to use on the vertices
+		// clipping made. Every lit draw has it where the CPU lights, so they all share one shader and input layout.
+		bool cpuLit = false;
+		// With cpuLit: numVerts * 8 bytes of it in RAM, or null when it's all zeroes (nothing lit on the CPU).
+		const u8 *cpuLitStream = nullptr;
+		int numVerts = 0;
+		// Of the vertices the draw reads, in decoded_ when active.
+		DecVtxFormat fmt;
+		ClipInfoFlags ShaderFlags(ClipInfoFlags flags) const {
+			return cpuLit ? (flags | ClipInfoFlags::CpuLit) : flags;
+		}
+	};
+	// Before the vertex shader is picked, which lighting on the CPU changes.
+	CpuClip BeginCpuClip(bool useHWTransform);
+	// For an active CpuClip: decodes the vertices into decoded_ and the indices into decIndex_, then clips and culls
+	// them there. clip->numVerts vertices of clip->fmt are then in decoded_, to be pushed.
+	void DecodeClipCull(CpuClip *clip, GEPrimitiveType *prim, int *vertexCount, int *maxIndex, bool *useElements);
+	// Resolves ClipInfoFlags::MinMaxZCheck, decoding the vertices into decoded_ to do so. At the start of the flush,
+	// before the flags are compared with the last ones.
+	void CheckSkinnedMinMaxZ(bool useHWTransform);
+	void DepthRasterSubmitHW(GEPrimitiveType prim, int vertexCount, const CpuClip &clip);
+
+	// With ClipInfoFlags::CpuCull, clips the triangles that cross the near plane, adding vertices to verts, and drops the
+	// primitives the GE culls: those entirely beyond the far plane, and the clipped triangles outside the guardband.
+	// verts are the decoded vertices the indices point into. Returns the new index count.
+	int ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVtxFormat &fmt, int *numVerts, u16 *inds, int indexCount);
+	// Whether lit draws get the stream of CPU-lit colors: where the CPU lights the triangles it clips.
+	bool CpuLightsClipped() const;
 
 	void ApplyFramebufferRead(FBOTexState *fboTexState);
+	// For BindFramebufferAsColorTexture, when the draw reads the target for shader blending.
+	int ShaderReadBindFlags() const;
 
 	void InitDepthRaster();
 	void ShutdownDepthRaster();
 	void DepthRasterSubmitRaw(GEPrimitiveType prim, const VertexDecoder *dec, uint32_t vertTypeID, int vertexCount);
-	void DepthRasterPredecoded(GEPrimitiveType prim, const void *inVerts, int numDecoded, const VertexDecoder *dec, int vertexCount);
+	void DepthRasterPredecoded(GEPrimitiveType prim, const void *inVerts, int numDecoded, const VertexDecoder *dec, int vertexCount, const DecVtxFormat *fmt = nullptr);
 	bool CalculateDepthDraw(DepthDraw *draw, GEPrimitiveType prim, int vertexCount, int numDecoded);
 	void CommitDepthDraw(const DepthDraw &draw, int vertexCount, int numDecoded);
 
@@ -245,6 +297,7 @@ protected:
 		gstate_c.vertBounds.minV = 512;
 		gstate_c.vertBounds.maxU = 0;
 		gstate_c.vertBounds.maxV = 0;
+		gstate_c.queuedSelfTextureDraws.Clear();
 	}
 
 	inline bool CollectedPureDraw() const {
@@ -287,6 +340,11 @@ protected:
 	bool useHWTransform_ = false;
 	// Used to prevent unnecessary flushing in softgpu.
 	bool flushOnParams_ = true;
+	// Whether the backend handles ClipInfoFlags::CpuCull in its hardware transform path.
+	bool cpuCullSupported_ = false;
+public:
+	bool CpuCullSupported() const { return cpuCullSupported_; }
+protected:
 	// Whether SubmitCurve may queue its output as predecoded, rather than through DispatchSubmitPrim.
 	bool curvesPredecoded_ = true;
 
@@ -303,6 +361,17 @@ protected:
 	u16 *decIndex_ = nullptr;
 	// Separate from decoded_, which can hold decoded vertices that haven't been flushed yet.
 	u8 *bboxScratch_ = nullptr;
+	// Per vertex of a CPU clipped draw: VERT_BEHIND_NEAR | VERT_BEYOND_FAR.
+	std::vector<u8> vertClass_;
+	std::vector<float> clipPos_;
+	std::vector<u16> clipInds_;
+	std::vector<u8> cpuLitDone_;
+	// Per original vertex, its colors when lit on the CPU, for the vertices clipping makes from it.
+	std::vector<u32> cpuLitColors_;
+	// The stream of CPU-lit colors (see CpuClip::cpuLitStream).
+	std::vector<u8> cpuLitStream_;
+	// Whether the backend binds the stream of CPU-lit colors.
+	bool cpuLitStreamSupported_ = false;
 
 	// Cached vertex decoders
 	DenseHashMap<u32, VertexDecoder *> decoderMap_;
@@ -344,6 +413,8 @@ protected:
 	const VertexDecoder *dec_ = nullptr;
 	u32 lastVType_ = -1;  // corresponds to dec_.  Could really just pick it out of dec_...
 	int numDrawVerts_ = 0;
+	// For an engine that queues its draws elsewhere (the software renderer).
+	bool alwaysFlush_ = false;
 	int numDrawInds_ = 0;
 	int vertexCountInDrawCalls_ = 0;
 	// How many vertices software transform expands the queued points, lines and rectangles to (4 per
@@ -386,4 +457,5 @@ protected:
 	double rasterTimeStart_ = 0.0;
 
 	bool lastUseHwTransform_ = true;
+	bool lastCpuLit_ = false;
 };

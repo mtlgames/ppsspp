@@ -34,6 +34,8 @@
 #include "Core/HLE/scePower.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelInterrupt.h"
+#include "Core/HLE/sceKernelModule.h"
+#include "Common/System/System.h"
 
 struct VolatileWaitingThread {
 	SceUID threadID;
@@ -49,7 +51,7 @@ const int PSP_POWER_ERROR_INVALID_SLOT = 0x80000102;
 
 const int PSP_POWER_CB_AC_POWER = 0x00001000;
 const int PSP_POWER_CB_BATTERY_EXIST = 0x00000080;
-const int PSP_POWER_CB_BATTERY_FULL = 0x00000064;
+const int PSP_POWER_CB_BATTERY_PERCENT = 0x0000007F;
 
 const int POWER_CB_AUTO = -1;
 
@@ -196,8 +198,21 @@ void __PowerDoState(PointerWrap &p) {
 	Do(p, volatileWaitingThreads);
 }
 
+// The XMB shows the battery level, so there we report the host's. Games keep a full battery:
+// a changing value would make them behave differently between runs, and some refuse to save
+// when it's low.
+static int BatteryPercent() {
+	if (__KernelIsRunningVSH() && System_GetPropertyBool(SYSPROP_CAN_READ_BATTERY_PERCENTAGE)) {
+		const int64_t percent = System_GetPropertyInt(SYSPROP_BATTERY_PERCENTAGE);
+		if (percent >= 0 && percent <= 100) {
+			return (int)percent;
+		}
+	}
+	return 100;
+}
+
 static int scePowerGetBatteryLifePercent() {
-	return hleLogDebug(Log::HLE, 100);
+	return hleLogDebug(Log::HLE, BatteryPercent());
 }
 
 static int scePowerGetBatteryLifeTime() {
@@ -231,6 +246,11 @@ static int scePowerIsLowBattery() {
 }
 
 static int scePowerIsSuspendRequired() {
+	return hleLogDebug(Log::HLE, 0);
+}
+
+// Whether a suspend, standby or reboot request is pending. We never have one.
+static int scePowerIsRequest() {
 	return hleLogDebug(Log::HLE, 0);
 }
 
@@ -281,7 +301,7 @@ static int scePowerRegisterCallback(int slot, int cbId) {
 		}
 	}
 	if (retval >= 0) {
-		int arg = PSP_POWER_CB_AC_POWER | PSP_POWER_CB_BATTERY_EXIST | PSP_POWER_CB_BATTERY_FULL;
+		int arg = PSP_POWER_CB_AC_POWER | PSP_POWER_CB_BATTERY_EXIST | (BatteryPercent() & PSP_POWER_CB_BATTERY_PERCENT);
 		__KernelNotifyCallback(cbId, arg);
 	}
 	return hleLogDebugOrError(Log::HLE, retval);
@@ -606,6 +626,15 @@ static int scePowerTick() {
 	return hleLogDebug(Log::sceMisc, 0);
 }
 
+// These keep the PSP from suspending while held, which we never do anyway.
+static int scePowerLock(int unknown) {
+	return hleLogDebug(Log::sceMisc, 0);
+}
+
+static int scePowerUnlock(int unknown) {
+	return hleLogDebug(Log::sceMisc, 0);
+}
+
 static u32 scePowerCheckWlanCoexistenceClock() {
 	// PSP-1000 vs PSP-2000/3000
 	return hleLogDebug(Log::sceMisc, g_Config.iPSPModel);
@@ -639,10 +668,10 @@ static const HLEFunction scePower[] = {
 	{0X23436A4A, nullptr,                                     "scePowerGetInnerTemp",              '?', ""   },
 	{0X0CD21B1F, nullptr,                                     "scePowerSetPowerSwMode",            '?', ""   },
 	{0X165CE085, nullptr,                                     "scePowerGetPowerSwMode",            '?', ""   },
-	{0XD6D016EF, nullptr,                                     "scePowerLock",                      '?', ""   },
-	{0XCA3D34C1, nullptr,                                     "scePowerUnlock",                    '?', ""   },
+	{0XD6D016EF, &WrapI_I<scePowerLock>,                      "scePowerLock",                      'i', "i"  },
+	{0XCA3D34C1, &WrapI_I<scePowerUnlock>,                    "scePowerUnlock",                    'i', "i"  },
 	{0XDB62C9CF, &WrapI_U<scePowerCancelRequest>,             "scePowerCancelRequest",             'i', ""   },
-	{0X7FA406DD, nullptr,                                     "scePowerIsRequest",                 '?', ""   },
+	{0X7FA406DD, &WrapI_V<scePowerIsRequest>,                 "scePowerIsRequest",                 'i', ""   },
 	{0X2B7C7CF4, &WrapI_V<scePowerRequestStandby>,            "scePowerRequestStandby",            'I', ""   },
 	{0XAC32C9CC, &WrapI_V<scePowerRequestSuspend>,            "scePowerRequestSuspend",            'I', ""   },
 	{0X2875994B, nullptr,                                     "scePower_2875994B",                 '?', ""   },
@@ -710,6 +739,7 @@ static int scePowerSetWakeupCondition(u32 condition) {
 const HLEFunction scePower_driver[] = {
 	{0X5F5006D2, &WrapI_V<scePower_driver_5F5006D2>,          "scePower_driver_5F5006D2",          'i', ""   },
 	{0XBA566CD0, &WrapI_U<scePowerSetWakeupCondition>,        "scePowerSetWakeupCondition",        'i', "x"  },
+	{0X469989AD, &WrapU_UUU<scePowerSetClockFrequency>,       "scePowerSetClockFrequency630",      'x', "xxx"},
 };
 
 void Register_scePower_driver() {
@@ -735,4 +765,8 @@ void Register_sceMePower_driver() {
 
 void Register_sceSuspendForUser() {
 	RegisterHLEModule("sceSuspendForUser", ARRAY_SIZE(sceSuspendForUser), sceSuspendForUser);
+}
+
+void Register_sceSuspendForKernel() {
+	RegisterHLEModule("sceSuspendForKernel", ARRAY_SIZE(sceSuspendForUser), sceSuspendForUser);
 }

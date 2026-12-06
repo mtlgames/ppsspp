@@ -44,11 +44,14 @@ IRFrontend::IRFrontend(bool startDefaultPrefix) {
 	g_breakpoints.ClearSkipFirst();
 }
 
-void IRFrontend::DoState(PointerWrap &p) {
+bool IRFrontend::DoState(PointerWrap &p) {
 	auto s = p.Section("Jit", 1, 2);
 	if (!s)
-		return;
+		return false;
 
+	const bool oldStartDefaultPrefix = js.startDefaultPrefix;
+	const bool oldHasSetRounding = js.hasSetRounding;
+	const u8 oldLastSetRounding = js.lastSetRounding;
 	Do(p, js.startDefaultPrefix);
 	if (s >= 2) {
 		Do(p, js.hasSetRounding);
@@ -62,6 +65,23 @@ void IRFrontend::DoState(PointerWrap &p) {
 	// The debugger sets this so that "go" on a breakpoint will actually... go.
 	// But if they reset, we can end up hitting it by mistake, since it's based on PC and ticks.
 	g_breakpoints.ClearSkipFirst();
+
+	if (p.mode != PointerWrap::MODE_READ) {
+		return false;
+	}
+	// Blocks only switch rounding modes if hasSetRounding was set when they were compiled, and
+	// assume default prefixes at their start if startDefaultPrefix was.
+	if ((js.hasSetRounding && !oldHasSetRounding) || (!js.startDefaultPrefix && oldStartDefaultPrefix)) {
+		return true;
+	}
+	// The other way round, the blocks already compiled just do more than they need to. Keep the
+	// flags that way, or a loaded hasSetRounding of false would have UpdateFCR31() throw them all
+	// away for a rounding mode they handle fine. lastSetRounding says they were compiled with the
+	// rounding checks, so the next compile doesn't throw them away to add them either.
+	js.hasSetRounding = js.hasSetRounding || oldHasSetRounding;
+	js.startDefaultPrefix = js.startDefaultPrefix && oldStartDefaultPrefix;
+	js.lastSetRounding = oldLastSetRounding;
+	return false;
 }
 
 bool IRFrontend::UpdateFCR31(u32 fcr31) {
@@ -112,10 +132,10 @@ void IRFrontend::FlushPrefixV() {
 void IRFrontend::EatInstruction(MIPSOpcode op) {
 	MIPSInfo info = MIPSGetInfo(op);
 	if (info & DELAYSLOT) {
-		ERROR_LOG_REPORT_ONCE(ateDelaySlot, Log::JIT, "Ate a branch op.");
+		ERROR_LOG_REPORT_ONCE(ateDelaySlot, Log::JIT, "Ate a branch op at %08x", js.compilerPC);
 	}
 	if (js.inDelaySlot) {
-		ERROR_LOG_REPORT_ONCE(ateInDelaySlot, Log::JIT, "Ate an instruction inside a delay slot.");
+		ERROR_LOG_REPORT_ONCE(ateInDelaySlot, Log::JIT, "Ate an instruction inside a delay slot at %08x", js.compilerPC);
 	}
 
 	CheckBreakpoint(GetCompilerPC() + 4);
@@ -143,7 +163,7 @@ bool IRFrontend::CheckRounding(u32 blockAddress) {
 
 	// Drat.  The VFPU hit an uneaten prefix at the end of a block.
 	if (js.startDefaultPrefix && js.MayHavePrefix()) {
-		WARN_LOG_REPORT(Log::JIT, "An uneaten prefix at end of block for %08x", blockAddress);
+		WARN_LOG(Log::JIT, "An uneaten prefix at end of block for %08x", blockAddress);
 		logBlocks = 1;
 		js.LogPrefix();
 
@@ -176,7 +196,7 @@ void IRFrontend::Comp_ReplacementFunc(MIPSOpcode op) {
 	bool disabled = (entry->flags & REPFLAG_DISABLED) != 0;
 	if (!disabled && funcSize != SymbolMap::INVALID_ADDRESS && funcSize > sizeof(u32)) {
 		// We don't need to disable hooks, the code will still run.
-		if ((entry->flags & (REPFLAG_HOOKENTER | REPFLAG_HOOKEXIT)) == 0) {
+		if ((entry->flags & (REPFLAG_HOOK | REPFLAG_HOOKEXIT)) == 0) {
 			// Any breakpoint at the func entry was already tripped, so we can still run the replacement.
 			// That's a common case - just to see how often the replacement hits.
 			disabled = g_breakpoints.RangeContainsBreakPoint(GetCompilerPC() + sizeof(u32), funcSize - sizeof(u32));
@@ -191,7 +211,7 @@ void IRFrontend::Comp_ReplacementFunc(MIPSOpcode op) {
 		ir.Write(IROp::SetPCConst, 0, 0, 0, GetCompilerPC());
 		ir.Write(IROp::CallReplacement, IRTEMP_0, 0, 0, index);
 
-		if (entry->flags & (REPFLAG_HOOKENTER | REPFLAG_HOOKEXIT)) {
+		if (entry->flags & (REPFLAG_HOOK | REPFLAG_HOOKEXIT)) {
 			// Compile the original instruction at this address.  We ignore cycles for hooks.
 			ApplyRoundingMode();
 			MIPSCompileOp(Memory::Read_Instruction(GetCompilerPC()), this);
@@ -218,7 +238,19 @@ void IRFrontend::Comp_Generic(MIPSOpcode op) {
 	const bool setsMode = MIPS_IS_CTC1_FCR31(op.encoding);
 	if (isSyscall || setsMode)
 		RestoreRoundingMode(setsMode);
+	const bool endsBlock = (info & ENDS_BLOCK) != 0;
+	if (endsBlock) {
+		ir.Write(IROp::Downcount, 0, 0, 0, js.downcountAmount);
+		js.downcountAmount = 0;
+		// It goes on from its own pc (halt).
+		ir.Write(IROp::SetPCConst, 0, 0, 0, GetCompilerPC());
+	}
 	ir.Write(IROp::Interpret, 0, 0, 0, op.encoding);
+	if (endsBlock) {
+		ir.Write(IROp::ExitToPC);
+		js.compiling = false;
+		return;
+	}
 	if (setsMode)
 		UpdateRoundingMode();
 	if (isSyscall || setsMode)
@@ -269,12 +301,24 @@ u32 IRFrontend::GetCompilerPC() {
 	return js.compilerPC;
 }
 
-MIPSOpcode IRFrontend::GetOffsetInstruction(int offset) {
-	const u32 addr = GetCompilerPC() + 4 * offset;
+bool IRFrontend::IsMediaEngine() const {
+	return space_ && space_->IsMediaEngine();
+}
+
+// The Media Engine's code runs as it is in memory: replacements and hooks are the main CPU's.
+MIPSOpcode IRFrontend::ReadOp(u32 addr) const {
+	if (IsMediaEngine()) {
+		return space_->IsValid4AlignedAddress(addr) ? MIPSOpcode(space_->ReadUnchecked_U32(addr)) : MIPSOpcode(0);
+	}
 	return Memory::IsValid4AlignedAddress(addr) ? ReadExecutedOp(addr) : Memory::Read_Instruction(addr);
 }
 
-void IRFrontend::DoJit(u32 em_address, std::vector<IRInst> &instructions, u32 &mipsBytes) {
+MIPSOpcode IRFrontend::GetOffsetInstruction(int offset) {
+	return ReadOp(GetCompilerPC() + 4 * offset);
+}
+
+void IRFrontend::DoJit(u32 em_address, std::vector<IRInst> &instructions, u32 &mipsBytes, bool timePhases) {
+	const uint64_t start = timePhases ? time_now_fast_ticks() : 0;
 	js.cancel = false;
 	js.blockStart = em_address;
 	js.compilerPC = em_address;
@@ -283,7 +327,7 @@ void IRFrontend::DoJit(u32 em_address, std::vector<IRInst> &instructions, u32 &m
 	js.hadBreakpoints = false;
 	js.blockWrotePrefixes = false;
 	js.inDelaySlot = false;
-	js.kernelMode = Memory::IsKernelCodeAddress(em_address);
+	js.kernelMode = IsMediaEngine() || Memory::MayRunInKernelMode(em_address);
 
 	js.PrefixStart();
 	ir.Clear();
@@ -295,7 +339,7 @@ void IRFrontend::DoJit(u32 em_address, std::vector<IRInst> &instructions, u32 &m
 		// Jit breakpoints are quite fast, so let's do them in release too.
 		CheckBreakpoint(GetCompilerPC());
 
-		MIPSOpcode inst = ReadExecutedOp(GetCompilerPC());
+		MIPSOpcode inst = IsMediaEngine() ? ReadOp(GetCompilerPC()) : ReadExecutedOp(GetCompilerPC());
 		js.downcountAmount += MIPSGetInstructionCycleEstimate(inst);
 		MIPSCompileOp(inst, this);
 		js.compilerPC += 4;
@@ -309,14 +353,17 @@ void IRFrontend::DoJit(u32 em_address, std::vector<IRInst> &instructions, u32 &m
 
 	mipsBytes = js.compilerPC - em_address;
 
-	IRWriter simplified;
+	IRWriter &simplified = simplified_;
+	simplified.Clear();
 	IRWriter *code = &ir;
+	const uint64_t passStart = timePhases ? time_now_fast_ticks() : 0;
 	if (!js.hadBreakpoints) {
-		std::vector<IRPassFunc> passes{
+		IRPassFunc passes[16]{
 			&ApplyMemoryValidation,
 			&RemoveLoadStoreLeftRight,
 			&OptimizeFPMoves,
 			&PropagateConstants,
+			&ResolveKernelMemory,
 			&PurgeTemps,
 			&ReduceVec4Flush,
 			&OptimizeLoadsAfterStores,
@@ -324,12 +371,15 @@ void IRFrontend::DoJit(u32 em_address, std::vector<IRInst> &instructions, u32 &m
 			// &MergeLoadStore,
 			// &ThreeOpToTwoOp,
 		};
+		size_t numPasses = 0;
+		while (passes[numPasses])
+			numPasses++;
 
 		if (opts.optimizeForInterpreter) {
 			// Add special passes here.
-			passes.push_back(&OptimizeForInterpreter);
+			passes[numPasses++] = &OptimizeForInterpreter;
 		}
-		if (IRApplyPasses(passes.data(), passes.size(), ir, simplified, opts))
+		if (IRApplyPasses(passes, numPasses, ir, simplified, opts))
 			logBlocks = 1;
 		code = &simplified;
 		//if (ir.GetInstructions().size() >= 24)
@@ -337,16 +387,26 @@ void IRFrontend::DoJit(u32 em_address, std::vector<IRInst> &instructions, u32 &m
 	}
 
 	if (!mipsTracer.tracing_enabled) {
-		instructions = code->GetInstructions();
+		instructions.assign(code->GetInstructions().begin(), code->GetInstructions().end());
 	}
 	else {
-		std::vector<IRInst> block_instructions = code->GetInstructions();
+		std::vector<IRInst> block_instructions(code->GetInstructions().begin(), code->GetInstructions().end());
 		instructions.reserve(block_instructions.size() + 2); // +2 for Downcount and LogIRBlock
 		// The first instruction is "Downcount"
 		instructions.push_back(block_instructions.front());
 		// prepare_block() fills in the constant, unless it fails to record the block.
 		instructions.push_back({ IROp::LogIRBlock, {0}, 0, 0, INVALID_TRACE_INDEX });
 		std::copy(block_instructions.begin() + 1, block_instructions.end(), std::back_inserter(instructions));
+	}
+	if (timePhases) {
+		lastEnd_ = time_now_fast_ticks();
+		const double nanosPerTick = fast_ticks_to_nanos();
+		lastFrontendNanos_ = (int64_t)((passStart - start) * nanosPerTick);
+		lastPassNanos_ = (int64_t)((lastEnd_ - passStart) * nanosPerTick);
+	} else {
+		lastEnd_ = 0;
+		lastFrontendNanos_ = 0;
+		lastPassNanos_ = 0;
 	}
 
 	if (logBlocks > 0 && dontLogBlocks == 0) {

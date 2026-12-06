@@ -47,7 +47,7 @@ platforms. Where arch is x64 or ARM64.
 A working invocation, and the traps around it:
 
 ```bash
-./Windows/x64/Debug/PPSSPPHeadless.exe -i --debugger=34567 --timeout-wall=100000 --graphics=software --log \
+./Windows/x64/Debug/PPSSPPHeadless.exe --cpu=interpreter --debugger=34567 --timeout-wall=100000 --graphics=software --log \
     --root pspautotests/tests/../ pspautotests/tests/cpu/cpu_alu/cpu_alu.prx > hl.log 2>&1 &
 # wait for "Listening on port" in hl.log, then:
 ./Tools/wsdbg/target/release/wsdbg.exe 34567 --sync --sync-timeout 15 < script.txt
@@ -55,7 +55,9 @@ A working invocation, and the traps around it:
 
 - **The timeouts apply to the whole session**, not per test. `--timeout-wall=N` is real seconds and
   `--timeout-emulated=N` is emulated ones; both default to infinity, both can be set at once, and whichever
-  is reached first ends the run (`TIMEOUT` or `TIMEOUT (emulated)`). `--timeout` is the old name for
+  is reached first ends the run (`TIMEOUT` or `TIMEOUT (emulated)`). With `--state=`, emulated time counts
+  from when the state has loaded: until then the game boots for however long the load takes on the host, so
+  counting from boot made runs end on different frames. `--timeout` is the old name for
   `--timeout-wall`. As soon as you pass one it applies to your whole interactive debugging session too, so
   pass something huge (`--timeout-wall=100000`) or the process exits out from under you mid-session. The
   wall-clock check is skipped while `IsDebuggerPresent()`; the emulated one doesn't need that escape hatch,
@@ -85,11 +87,8 @@ A working invocation, and the traps around it:
   that can't be honored is fatal in headless (exit 1) instead of falling back to a random port. If you still suspect
   you're talking to the wrong process, the `version` response carries `pid` and `path` - check them.
 - **The headless build defaults to JIT** (`Headless.cpp`, `CPUCore cpuCore = CPUCore::JIT`), despite
-  `g_Config.iCpuCore` being force-set to INTERPRETER just above - `ApplyToConfig()` has the final say. Pass `-i` for
-  the interpreter.
-- **`-r` is ambiguous in headless**: it's both "use IR interpreter" (legacy short cpu-core flag) and `--root`'s short
-  form. Passing `-r` makes it eat the *next* argument as the root path, silently dropping e.g. `--debugger=PORT` so
-  the server never starts. Use `--cpu=ir` instead. (`-i`, `-j`, `-J` are unambiguous.)
+  `g_Config.iCpuCore` being force-set to INTERPRETER just above - `ApplyToConfig()` has the final say. Pass
+  `--cpu=interpreter` for the interpreter. (`-r` is `--root`, which eats the next argument as the root path.)
 - When a test finishes, headless exits and the WebSocket connection closes (`CloseFrame { code: Away }`). So "the
   connection just closed" after a `cpu.resume` normally means **the breakpoint you were counting on never tripped**
   and the game ran to completion - not a transport problem.
@@ -224,6 +223,25 @@ To check that a game keeps running after `--state=` loads, pass `--frame-stats`:
 the flips in each emulated second since the load. A stuck or crashed game shows as zeros or a short list, and a
 steady game as a flat 30 or 60. The state's load result is printed too, and a failed load exits 1.
 
+Headless can also boot a savestate without its game: pass the `.ppst` as the file to run, without `--state=`.
+The state says which game it's from and whether that was booted from an ISO, a PBP or an ELF, so compat.ini and
+the game's config apply. An ISO game gets a disc with nothing on it: files it had open are dropped when the state
+loads, and opening any file fails. Most games keep running for a few seconds without the disc, enough to measure,
+but a state taken while the game streams music or video, or just before it loads a level, soon hits those errors,
+so save perf states in the middle of gameplay. Headless prints `Failed disc reads: N` at the end, counted from
+the load: opens of files on the disc and reads and seeks on dropped handles. A state that keeps it at 0, or close,
+measures the game as it really runs. Only states saved since the disc ID was added to them (`SaveStart` version 6)
+boot this way. The app doesn't: it refuses a `.ppst` as before. States can't be saved while running from one this
+way (`--save-state` is refused): without the disc the game isn't in a state worth keeping.
+
+`Tools/headless_bench.py` takes such states as games (`--game some.ppst`, or `--state-dir DIR` for every `.ppst`
+in a directory), and reports the failed disc reads with the timings.
+
+To get past menus, `--press=SECONDS:MASK[:DURATION],...` holds buttons at emulated times (`MASK` is a sceCtrl
+mask, `0x8` START and `0x4000` CROSS, held 0.15 seconds by default), and `--screenshot-at=SECONDS:FILE,...` saves
+screenshots along the way. `--record-dump-at=SECONDS:FILE,...` records a GE frame dump of the frame after each
+time, so a glitch found in a screenshot series can be dumped from the same run (the times are deterministic).
+
 For audio, `--dump-audio=FILE.wav` records the mixed output (before the game volume setting) for the whole run.
 An audio glitch you can hear usually shows in the waveform: a click is a jump between neighbouring samples, and
 a repeated or dropped mixer block is two identical 64-sample runs in a row.
@@ -278,6 +296,69 @@ shows as emitter and IR pass functions; profile 20 emulated seconds or more to s
 To compare two builds by where the time goes, profile one game at a time: several at once wait on each
 other's GPU work, which moves the shares.
 
+The IR interpreter's report (`--cpu=ir`) ends with register statistics, for choosing which guest registers
+a native JIT keeps in host registers all the time (`GetStaticAllocations()`). They model a register cache
+on the block runs the profiler saw: a `REGUSE` line per GPR and FPU register counts the loads from the
+context a run needs (the register is read before the block writes it) and the stores back (it's dirty at
+an exit the run passes, taken or not), which is what a static allocation saves. `REGDISTINCT` lines give
+how many registers a run touches, for how few can be left to allocate. Any host's build does: the IR is
+the same. Savestates run without their games (above) give a set of games quickly, and `--graphics=null`
+keeps it to the CPU. Averaged over the games of a savestate collection in November 2026, without any static allocation there
+would be 540 loads and stores per 1000 IR instructions, half of them for `a0`, `a1`, `v0`, `ra`, `sp` and
+`v1`. The next eight are `a2`, `a3`, `s0`, `t0`, `s1`, `s2`, `t1` and `s3`, which leave a seventh, and
+after those no register is worth much (`t2` 2%, `s4` 2%). A block run is 11 IR instructions and touches 4
+GPRs at the median, 8 or fewer in 90%. The FPU registers are a tenth of the GPRs, `f12` first.
+
+### Timing the JIT compiler
+
+`--jit-bench=N` (app and headless, IR JITs) recompiles every block in the cache after N flips: five times
+timing each block's frontend, IR passes, backend and finalize, then five times timing only whole blocks,
+as games compile. It logs the best of each, per block, and two things to check a change by: a hash of the
+IR the passes made, which a change to the passes or the frontend shouldn't change, and how much host code
+the blocks came to, which a change to a backend shouldn't change. (A hash of the code would change from
+launch to launch with ASLR, which moves the addresses in it. Even the size can move by a few bytes when a
+change moves static data.) It also logs how long clearing the cache took, a stall of its own when a game
+fills the code space.
+
+```bash
+PPSSPPHeadless --cpu=jit-ir --log --graphics=software --jit-bench=300 --timeout-wall=60 --state=GAME.ppst GAME.iso 2>&1 | grep "JIT bench"
+python Tools/android_run.py -- --jit-bench=300 --state=/sdcard/PSP/PPSSPP_STATE/GAME.ppst /sdcard/PSP/GAME.iso   # then adb logcat
+```
+
+Only compare runs that compiled the same number of blocks: a savestate load keeps the blocks from before
+it where memory didn't change, so the set depends on when the load happened. A desktop gives the same time
+to about 1%, a phone only to a few percent from launch to launch, so take the best of a few launches there.
+For where the time goes inside the compiler, use a sampling profiler (simpleperf on Android) rather than
+frame profiler scopes: on some phones reading the clock costs far more than a pass takes. A Galaxy S8's
+kernel traps the counter reads, at about 0.28 µs each, which makes a scope cost about 0.7 µs while the
+profiler is on (the `Profiler` unit test prints both). For the same reason, games' blocks are timed only
+whole; the JIT debug overlay times the phases while it shows.
+
+### Finding stalls with the frame profiler
+
+The frame profiler (`Common/Profiler/Profiler.h`) is compiled into every build, and off until
+something turns it on. `--profile-log=FILE` (app and headless) does, and writes a JSON line per frame with each thread's time per scope category, plus, for
+each slow frame, every scope of at least `--profile-span-ms` (default 1) that ended in it, with its
+label: which syscall, CoreTiming event, module file or pipeline. A frame is slow when it takes at least
+`--profile-hitch-ms` (default 25) and 1.5 times the median of the frames before it; each one also gets a
+`Profiler: Frame` line in the log naming its longest scopes.
+
+```bash
+python Tools/profile_report.py profile.jsonl              # summary, causes, the worst frames' scopes
+python Tools/profile_report.py profile.jsonl --frame 1234 # one frame
+```
+
+The report only counts a slow frame as a stall if it fell behind the emulated time it covered (each
+vblank in it is 16.7 ms on a PSP): a game that doesn't flip for ten vblanks while loading shows a 167 ms
+frame on hardware too. It sums the stalls' time by thread and category from the exact per-frame totals,
+for the emulator thread and the render thread (a worker's time matters where something waits for it,
+which shows as `wait_*`), and lists the labelled scopes.
+
+To find the stalls a player sees, measure a cold first run: `--shader-cache=false`, and 1x rendering
+resolution so the GPU matters less. Getting into the game from boot takes a script (see "Driving the
+app, or a phone" in [adhoc-multiplayer-testing.md](adhoc-multiplayer-testing.md)): pressing buttons at
+random gets stuck in profile and save menus.
+
 ## Debugging and breakpoint considerations
 
 It might be worth trying the interpreter - all types of breakpoints are the most reliable with this CPU backend.
@@ -286,7 +367,7 @@ as reliable, but are maybe not quite there.
 
 Concretely, as measured against the headless build (2026-08-16), per CPU backend:
 
-| | interpreter (`-i`) | JIT (`-j`) / IR JIT (`-J`) |
+| | interpreter | JIT / IR JIT |
 |---|---|---|
 | `cpu.breakpoint.*` (exec) | works | works |
 | `cpu.stepInto/Over/Out`, `runUntil`, `nextHLE` | works | works |
@@ -316,7 +397,7 @@ first-chance exception in Visual Studio. To keep the debugger out of the way whe
 - **gdb (Linux/Android)**: `handle SIGSEGV nostop noprint pass`.
 
 The `pspautotests/tests/cpu/crash/crash_*.prx` binaries each make one bad access (read, write, float, bad jump),
-which makes them the quickest check that the handler works on a platform: run one with `-j` in headless. They
+which makes them the quickest check that the handler works on a platform: run one with `--cpu=jit` in headless. They
 should print the guest exception and exit 0, not die with signal 11.
 
 ## Debugging a game that works on hardware but not in PPSSPP
@@ -359,7 +440,7 @@ Finding the function:
 1. **Get to the right moment.** Confirm the thing is actually happening before breaking on it - SSX's
    videos only start 11.5s in, and a screenshot from earlier just shows the paper background. `memory.read` of
    the decode buffer at a few `cpu.runUntilTime` points tells you when it starts changing.
-2. **Break on the write**, under the interpreter (`-i`), since JIT memory breakpoints only work for constant
+2. **Break on the write**, under the interpreter (`--cpu=interpreter`), since JIT memory breakpoints only work for constant
    addresses: `memory.breakpoint.add address=<a pixel mid-framebuffer> size=4 write=true enabled=true`, then
    `cpu.resume`. Pick a pixel in the middle of the frame, not the first one, which clears also hit.
 3. **`hle.backtrace`** gives the function's entry address. Addresses come back
@@ -382,7 +463,7 @@ hle.backtrace
 
 ```bash
 Tools/wsdbg/target/release/wsdbg.exe --sync --compact --quiet --launch \
-    Windows/x64/Release/PPSSPPHeadless.exe GAME.iso --memstick=memstick -i --graphics=vulkan \
+    Windows/x64/Release/PPSSPPHeadless.exe GAME.iso --memstick=memstick --cpu=interpreter --graphics=vulkan \
     --timeout-wall=240 < script.txt 2>/dev/null | grep -v '^<- log'
 ```
 

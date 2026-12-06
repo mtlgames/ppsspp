@@ -32,6 +32,8 @@
 #include "Core/Debugger/SymbolMap.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/MIPS/JitCommon/JitBlockCache.h"
+#include "Core/MIPS/Interpreter.h"
+#include "Core/MIPS/MeCore.h"
 #include "Core/MIPS/MIPSCodeUtils.h"
 #include "Core/MIPS/MIPSDebugInterface.h"
 #include "Core/MIPS/MIPSAsm.h"
@@ -44,20 +46,24 @@
 #include "Core/Config.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/ReplaceTables.h"
+#include "Core/HW/MMIO.h"
 #include "Core/MIPS/MIPSAnalyst.h"
 #include "Core/MIPS/JitCommon/JitState.h"
+#include "Common/Serialize/Serializer.h"
 #if PPSSPP_ARCH(RISCV64)
 #include "Core/MIPS/RiscV/RiscVVfpuDot.h"
 #elif PPSSPP_ARCH(LOONGARCH64)
 #include "Core/MIPS/LoongArch64/LoongArch64VfpuDot.h"
+#elif PPSSPP_ARCH(ARM64)
+#include "Core/MIPS/ARM64/Arm64VfpuDot.h"
 #endif
 #include "unittest/UnitTest.h"
 
 // The clock as the terminating syscall sees it, so the cores can be compared on cycles too.
 static u64 g_terminatorTicks;
 
-void UnitTestTerminator() {
-	g_terminatorTicks = CoreTiming::GetTicks(currentMIPS);
+void UnitTestTerminator(MIPSState *mips) {
+	g_terminatorTicks = CoreTiming::GetTicks(mips);
 	// Bails out of jit so we can time things.
 	coreState = CORE_POWERDOWN;
 	hleSkipDeadbeef();
@@ -67,7 +73,7 @@ void UnitTestTerminator() {
 // (0x00400000 unless flushed to zero). HLE must always see the host's own mode.
 static std::vector<u32> g_roundingProbes;
 
-void UnitTestRoundingProbe() {
+void UnitTestRoundingProbe(MIPSState *mips) {
 	volatile float one = 1.0f, three = 3.0f, fltMin = FLT_MIN, half = 0.5f;
 	float third = one / three;
 	float denormal = fltMin * half;
@@ -87,7 +93,7 @@ HLEFunction UnitTestFakeSyscalls[] = {
 double ExecCPUTest(bool clearCache = true) {
 	int blockTicks = 1000000;
 
-	if (MIPSComp::jit) {
+	if (mipsr4k.jit) {
 		currentMIPS->pc = PSP_GetUserMemoryBase();
 		MIPSComp::JitAt(currentMIPS);
 	}
@@ -101,15 +107,15 @@ double ExecCPUTest(bool clearCache = true) {
 		}
 	}, 0.5, 1000);
 
-	if (MIPSComp::jit) {
-		JitBlockCacheDebugInterface *cache = MIPSComp::jit->GetBlockCacheDebugInterface();
+	if (mipsr4k.jit) {
+		JitBlockCacheDebugInterface *cache = mipsr4k.jit->GetBlockCacheDebugInterface();
 		if (cache) {
 			JitBlockDebugInfo block = cache->GetBlockDebugInfo(0);
 			WARN_LOG(Log::JIT, "Executed %d target instrs, %d IR, for %d orig", (int)block.targetDisasm.size(), (int)block.irDisasm.size(), (int)block.origDisasm.size());
 		}
 
 		if (clearCache)
-			MIPSComp::jit->ClearCache();
+			mipsr4k.jit->ClearCache();
 	}
 
 	return callsPerSecond;
@@ -200,7 +206,7 @@ bool TestJit() {
 			printf("%s modified the code in PSP memory\n", core);
 			memoryClean = false;
 		}
-		if (MIPSComp::jit && Memory::ReadBlockShadow(PSP_GetUserMemoryBase()) == 0) {
+		if (mipsr4k.jit && Memory::ReadBlockShadow(PSP_GetUserMemoryBase()) == 0) {
 			printf("%s didn't enter its block in the block shadow\n", core);
 			memoryClean = false;
 		}
@@ -224,15 +230,27 @@ bool TestJit() {
 		mipsr4k.UpdateCore(CPUCore::IR_INTERPRETER);
 		ir_speed = ExecCPUTest(false);
 		checkMemoryClean("IR interpreter");
-		MIPSComp::jit->ClearCache();
+		mipsr4k.jit->ClearCache();
 		mipsr4k.UpdateCore(CPUCore::JIT);
 		jit_speed = ExecCPUTest(false);  // not clearing, so the below can do things.
 		checkMemoryClean("JIT");
 
+		// The native JIT keeps no IR, and compiles it again for the debugger.
+		MIPSComp::JitStats stats{};
+		mipsr4k.jit->GetStats(&stats);
+		if (stats.irArenaUsed != 0) {
+			printf("JIT kept %d IR instructions\n", (int)stats.irArenaUsed);
+			memoryClean = false;
+		}
+
 		// Disassemble
-		JitBlockCacheDebugInterface *cache = MIPSComp::jit->GetBlockCacheDebugInterface();
+		JitBlockCacheDebugInterface *cache = mipsr4k.jit->GetBlockCacheDebugInterface();
 		if (cache) {
 			JitBlockDebugInfo block = cache->GetBlockDebugInfo(0);  // Should only be one block.
+			if (block.irDisasm.empty()) {
+				printf("JIT block has no IR to show\n");
+				memoryClean = false;
+			}
 			std::vector<std::string> &lines = block.targetDisasm;
 			// Cut off at 25 due to the repetition above. Might need tweaking for large instructions.
 			const int cutoff = 50;
@@ -292,17 +310,27 @@ bool TestJitDotBench() {
 		Memory::WriteUnchecked_U32(MIPS_MAKE_BREAK(1), addr + 4);
 		Memory::WriteUnchecked_U32(MIPS_MAKE_JR_RA(), addr + 8);
 
-		for (int i = 0; i < 128; ++i)
-			currentMIPS->v[i] = 0.75f + (float)((i * 37) % 101) * 0.37f * ((i & 1) ? -1.0f : 1.0f);
+		auto resetRegs = []() {
+			for (int i = 0; i < 128; ++i)
+				currentMIPS->v[i] = 0.75f + (float)((i * 37) % 101) * 0.37f * ((i & 1) ? -1.0f : 1.0f);
+		};
+		// The IR interpreter calls the C++ versions, vfpu_dot() and vfpu_multi_dot().
+		resetRegs();
+		mipsr4k.UpdateCore(CPUCore::IR_INTERPRETER);
+		const double irCallsPerSecond = ExecCPUTest(false);
+		mipsr4k.jit->ClearCache();
+		resetRegs();
 		mipsr4k.UpdateCore(CPUCore::JIT);
 		const double callsPerSecond = ExecCPUTest(false);
 		if (getenv("PPSSPP_JITBENCH_DISASM")) {
-			JitBlockDebugInfo block = MIPSComp::jit->GetBlockCacheDebugInterface()->GetBlockDebugInfo(0);
+			// Not block 0, which the IR JITs keep as a placeholder.
+			JitBlockCacheDebugInterface *blocks = mipsr4k.jit->GetBlockCacheDebugInterface();
+			JitBlockDebugInfo block = blocks->GetBlockDebugInfo(blocks->GetBlockNumberFromStartAddress(PSP_GetUserMemoryBase()));
 			for (size_t i = 0; i < block.targetDisasm.size() && i < 80; i++)
 				printf("  %s\n", block.targetDisasm[i].c_str());
 		}
-		MIPSComp::jit->ClearCache();
-		printf("%-14s %6.2f ns per dot\n", seq.name, 1e9 / (callsPerSecond * groups * seq.dots));
+		mipsr4k.jit->ClearCache();
+		printf("%-14s %6.2f ns per dot, %6.2f in the IR interpreter\n", seq.name, 1e9 / (callsPerSecond * groups * seq.dots), 1e9 / (irCallsPerSecond * groups * seq.dots));
 	}
 
 	DestroyJitHarness();
@@ -337,7 +365,7 @@ static bool CheckReplacementHooks(u32 func, u32 size, const std::vector<u8> &cod
 	};
 	for (CPUCore core : cores) {
 		mipsr4k.UpdateCore(core);
-		const u32 hook = MIPSComp::jit->GetBlockShadowHookValue();
+		const u32 hook = mipsr4k.jit->GetBlockShadowHookValue();
 		EXPECT_EQ_HEX(Memory::ReadBlockShadow(func), hook);
 
 		// Compiling replaces the hook value with the block's entry.
@@ -346,11 +374,11 @@ static bool CheckReplacementHooks(u32 func, u32 size, const std::vector<u8> &cod
 		EXPECT_TRUE(block != 0 && block != hook);
 
 		// Destroying the block puts it back, whichever way it goes.
-		MIPSComp::jit->InvalidateCacheAt(func, 4);
+		mipsr4k.jit->InvalidateCacheAt(func, 4);
 		EXPECT_EQ_HEX(Memory::ReadBlockShadow(func), hook);
 		compile();
-		MIPSComp::jit->ClearCache();
-		EXPECT_EQ_HEX(Memory::ReadBlockShadow(func), MIPSComp::jit->GetBlockShadowHookValue());
+		mipsr4k.jit->ClearCache();
+		EXPECT_EQ_HEX(Memory::ReadBlockShadow(func), mipsr4k.jit->GetBlockShadowHookValue());
 
 		// Leave a block for the core switch to destroy.
 		compile();
@@ -362,7 +390,7 @@ static bool CheckReplacementHooks(u32 func, u32 size, const std::vector<u8> &cod
 	// Removing the hook while a block holds the entry clears it once the block is destroyed.
 	mipsr4k.UpdateCore(CPUCore::JIT);
 	compile();
-	RestoreReplacedInstructions(func, func + size);
+	RemoveReplacements(func, func + size);
 	EXPECT_FALSE(Replacement_IsHooked(func));
 	currentMIPS->ProcessPendingInvalidates();
 	EXPECT_EQ_HEX(Memory::ReadBlockShadow(func), 0);
@@ -398,7 +426,7 @@ static bool CheckReplacementHooks(u32 func, u32 size, const std::vector<u8> &cod
 
 	// The game overwriting the hooked instruction drops the hook.
 	MIPSAnalyst::ReplaceFunctions();
-	EXPECT_EQ_HEX(Memory::ReadBlockShadow(func), MIPSComp::jit->GetBlockShadowHookValue());
+	EXPECT_EQ_HEX(Memory::ReadBlockShadow(func), mipsr4k.jit->GetBlockShadowHookValue());
 	Memory::WriteUnchecked_U32(MIPS_MAKE_NOP(), func);
 	EXPECT_EQ_HEX(ReadExecutedOp(func).encoding, MIPS_MAKE_NOP());
 	EXPECT_FALSE(Replacement_IsHooked(func));
@@ -440,9 +468,613 @@ bool TestJitReplacementHooks() {
 
 	const bool success = CheckReplacementHooks(func, size, code);
 
-	RestoreReplacedInstructions(func, func + size);
+	RemoveReplacements(func, func + size);
 	Replacement_Shutdown();
 	MIPSAnalyst::Reset();
+	DestroyJitHarness();
+	return success;
+}
+
+// eret goes to EPC, or ErrorEPC with Status.ERL set, on every core, and ends the block: what follows
+// it doesn't run.
+bool TestCPUEret() {
+	SetupJitHarness();
+
+	const u32 base = PSP_GetUserMemoryBase();
+	const u32 target = base + 0x100;
+	const u32 terminator = MIPS_MAKE_SYSCALL("UnitTestFakeSyscalls", "UnitTestTerminator");
+	Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_V0, MIPS_REG_ZERO, 1), base);
+	Memory::WriteUnchecked_U32(0x42000018, base + 4);  // eret
+	Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_V0, MIPS_REG_ZERO, 2), base + 8);
+	Memory::WriteUnchecked_U32(terminator, base + 12);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_V1, MIPS_REG_ZERO, 3), target);
+	Memory::WriteUnchecked_U32(terminator, target + 4);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_BREAK(1), target + 8);
+
+	static const CPUCore cores[] = {
+		CPUCore::INTERPRETER,
+		CPUCore::IR_INTERPRETER,
+		CPUCore::JIT,
+	};
+	bool success = true;
+	for (CPUCore core : cores) {
+		mipsr4k.UpdateCore(core);
+		for (bool erl : { false, true }) {
+			if (mipsr4k.jit)
+				mipsr4k.jit->ClearCache();
+			currentMIPS->r[MIPS_REG_V0] = 0;
+			currentMIPS->r[MIPS_REG_V1] = 0;
+			currentMIPS->cop0[12] = erl ? 0x6 : 0x2;
+			currentMIPS->cop0[14] = erl ? base + 8 : target;
+			currentMIPS->cop0[30] = erl ? target : base + 8;
+			currentMIPS->pc = base;
+			coreState = CORE_RUNNING_CPU;
+			while (coreState == CORE_RUNNING_CPU)
+				mipsr4k.RunLoopUntil(CoreTiming::GetTicks(currentMIPS) + 1000000);
+
+			const u32 status = erl ? 0x2 : 0x0;
+			if (currentMIPS->r[MIPS_REG_V0] != 1 || currentMIPS->r[MIPS_REG_V1] != 3 || currentMIPS->cop0[12] != status) {
+				printf("eret on core %d (ERL %d): v0=%d v1=%d status=%08x, expected 1, 3, %08x\n", (int)core, (int)erl,
+					currentMIPS->r[MIPS_REG_V0], currentMIPS->r[MIPS_REG_V1], currentMIPS->cop0[12], status);
+				success = false;
+			}
+		}
+	}
+	mipsr4k.UpdateCore(CPUCore::INTERPRETER);
+
+	DestroyJitHarness();
+	return success;
+}
+
+// Kernel code reaching the GPIO block's registers on every core: a write, an acknowledge clearing a
+// status bit, reads back through lw and lwc1, and poison from a register nothing handles. Kernel
+// RAM too, at a constant address (which the IR makes a plain access) and through a register. Then
+// the registers through a savestate.
+bool TestMMIO() {
+	SetupJitHarness();
+	MMIO::Init();
+
+	// Kernel code, which may touch hardware registers.
+	const u32 base = 0x88000100;
+	auto sw = [](int rt, int rs, int imm) { return (0x2Bu << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF); };
+	auto lwc1 = [](int ft, int rs, int imm) { return (0x31u << 26) | (rs << 21) | (ft << 16) | (imm & 0xFFFF); };
+	auto sb = [](int rt, int rs, int imm) { return (0x28u << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF); };
+	auto lb = [](int rt, int rs, int imm) { return (0x20u << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF); };
+	const u32 ram = 0x88001000;
+	const u32 code[] = {
+		MIPS_MAKE_LUI(MIPS_REG_T0, 0xBE24),  // GPIO
+		MIPS_MAKE_ORI(MIPS_REG_T1, MIPS_REG_ZERO, 0x30),
+		sw(MIPS_REG_T1, MIPS_REG_T0, 0x20),  // Interrupt status.
+		MIPS_MAKE_ORI(MIPS_REG_T1, MIPS_REG_ZERO, 0x10),
+		sw(MIPS_REG_T1, MIPS_REG_T0, 0x24),  // Acknowledge, clears the bit.
+		MIPS_MAKE_LW(MIPS_REG_V0, MIPS_REG_T0, 0x20),
+		lwc1(0, MIPS_REG_T0, 0x20),
+		MIPS_MAKE_LUI(MIPS_REG_T2, 0xBC10),
+		MIPS_MAKE_LW(MIPS_REG_V1, MIPS_REG_T2, 0),
+		MIPS_MAKE_LUI(MIPS_REG_T3, ram >> 16),
+		sw(MIPS_REG_T1, MIPS_REG_T3, ram & 0xFFFF),
+		MIPS_MAKE_LW(MIPS_REG_A0, MIPS_REG_T3, ram & 0xFFFF),
+		MIPS_MAKE_ORI(MIPS_REG_T4, MIPS_REG_ZERO, 0x80),
+		sb(MIPS_REG_T4, MIPS_REG_A1, 4),  // a1 is ram, unknown to the IR.
+		lb(MIPS_REG_A2, MIPS_REG_A1, 4),
+		MIPS_MAKE_SYSCALL("UnitTestFakeSyscalls", "UnitTestTerminator"),
+		MIPS_MAKE_BREAK(1),
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(code); ++i)
+		Memory::WriteUnchecked_U32(code[i], base + (u32)i * 4);
+
+	static const CPUCore cores[] = {
+		CPUCore::INTERPRETER,
+		CPUCore::IR_INTERPRETER,
+		CPUCore::JIT,
+	};
+	bool success = true;
+	for (CPUCore core : cores) {
+		mipsr4k.UpdateCore(core);
+		MMIO::Init();
+		currentMIPS->r[MIPS_REG_V0] = 0;
+		currentMIPS->r[MIPS_REG_V1] = 0;
+		currentMIPS->r[MIPS_REG_A0] = 0;
+		currentMIPS->r[MIPS_REG_A1] = ram;
+		currentMIPS->r[MIPS_REG_A2] = 0;
+		currentMIPS->fi[0] = 0;
+		currentMIPS->pc = base;
+		coreState = CORE_RUNNING_CPU;
+		while (coreState == CORE_RUNNING_CPU)
+			mipsr4k.RunLoopUntil(CoreTiming::GetTicks(currentMIPS) + 1000000);
+
+		if (currentMIPS->r[MIPS_REG_V0] != 0x20 || currentMIPS->fi[0] != 0x20 || currentMIPS->r[MIPS_REG_V1] != MMIO::UNHANDLED_READ ||
+			currentMIPS->r[MIPS_REG_A0] != 0x10 || currentMIPS->r[MIPS_REG_A2] != 0xFFFFFF80) {
+			printf("MMIO on core %d: v0=%08x f0=%08x v1=%08x a0=%08x a2=%08x, expected 00000020, 00000020, %08x, 00000010, ffffff80\n", (int)core,
+				currentMIPS->r[MIPS_REG_V0], currentMIPS->fi[0], currentMIPS->r[MIPS_REG_V1], currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_A2], MMIO::UNHANDLED_READ);
+			success = false;
+		}
+
+		if (mipsr4k.jit) {
+			// The registers stay checked accesses, the constant RAM ones become plain.
+			JitBlockCacheDebugInterface *blocks = mipsr4k.jit->GetBlockCacheDebugInterface();
+			const JitBlockDebugInfo info = blocks->GetBlockDebugInfo(blocks->GetBlockNumberFromStartAddress(base));
+			int kernelOps = 0, plainOps = 0;
+			for (const std::string &line : info.irDisasm) {
+				if (line.find("LoadKernel") != std::string::npos || line.find("StoreKernel") != std::string::npos)
+					kernelOps++;
+				else if (line.find("Load32 ") != std::string::npos || line.find("Store32 ") != std::string::npos)
+					plainOps++;
+			}
+			// sw/sw/lw/lw/lwc1 to registers (lwc1 through a GPR), sb/lb through a1. The RAM store is
+			// plain, and the load after it plain too, or gone (the value forwarded).
+			if (kernelOps != 7 || plainOps < 1) {
+				printf("MMIO on core %d: %d kernel and %d plain loads/stores, expected 7 and at least 1\n", (int)core, kernelOps, plainOps);
+				for (const std::string &line : info.irDisasm)
+					printf("  %s\n", line.c_str());
+				success = false;
+			}
+		}
+	}
+	mipsr4k.UpdateCore(CPUCore::INTERPRETER);
+
+	struct MMIOState {
+		void DoState(PointerWrap &p) { MMIO::DoState(p); }
+	} state;
+	std::vector<u8> saved;
+	EXPECT_EQ_INT(CChunkFileReader::MeasureAndSavePtr(state, &saved), CChunkFileReader::ERROR_NONE);
+	MMIO::Init();
+	std::string error;
+	EXPECT_EQ_INT(CChunkFileReader::LoadPtr(saved.data(), saved.size(), state, &error), CChunkFileReader::ERROR_NONE);
+	currentMIPS->pc = base;
+	EXPECT_EQ_HEX(MMIO::Read(currentMIPS, 0xBE240020, 4), 0x20);
+
+	MMIO::Shutdown();
+	DestroyJitHarness();
+	return success;
+}
+
+// The Media Engine's address space: the main CPU's RAM and boot page, its own eDRAM (with its mirrors)
+// where the main CPU has its scratchpad, its own memory where the main CPU has VRAM, its own block
+// shadow. Then the interpreter running a
+// second CPU in it.
+bool TestMESpace() {
+	Memory::g_PSPModel = PSP_MODEL_FAT;
+	SetupJitHarness();
+	MMIO::Init();
+	bool success = true;
+
+	Memory::AddressSpace *space = Memory::CreateMESpace();
+	if (!space) {
+		printf("No Media Engine address space on this platform, skipping\n");
+		MMIO::Shutdown();
+		DestroyJitHarness();
+		return true;
+	}
+	EXPECT_EQ_HEX(space->edramSize, 0x00200000);
+
+	Memory::WriteUnchecked_U32(0x12345678, 0x08800000);
+	EXPECT_EQ_HEX(space->ReadUnchecked_U32(0x88800000), 0x12345678);
+	// Physical memory, uncached, through 0xA0000000.
+	EXPECT_EQ_HEX(space->ReadUnchecked_U32(0xA8800000), 0x12345678);
+	// Not VRAM: memory of its own, the same through 0x44000000 and 0xA4000000.
+	Memory::WriteUnchecked_U32(0x0BADF00D, 0x04000100);
+	space->WriteUnchecked_U32(0xFEEDF00D, 0xA4000100);
+	EXPECT_EQ_HEX(space->ReadUnchecked_U32(0x44000100), 0xFEEDF00D);
+	EXPECT_EQ_HEX(Memory::ReadUnchecked_U32(0x44000100), 0x0BADF00D);
+	// Without the depth layout the software renderer gives VRAM's mirrors.
+	const GPUCore gpuCore = PSP_CoreParameter().gpuCore;
+	PSP_CoreParameter().gpuCore = GPUCORE_SOFTWARE;
+	space->WriteUnchecked_U32(0, 0x04200100);
+	space->WriteUnchecked_U16(0x1234, 0x04200102);
+	EXPECT_EQ_HEX(space->ReadUnchecked_U32(0x04200100), 0x12340000);
+	EXPECT_EQ_HEX(space->ReadUnchecked_U16(0x04200102), 0x1234);
+	PSP_CoreParameter().gpuCore = gpuCore;
+	EXPECT_TRUE(space->IsValid4AlignedAddress(0xA8800000));
+	EXPECT_FALSE(Memory::g_mainSpace.IsValid4AlignedAddress(0xA8800000));
+
+	space->WriteUnchecked_U32(0xCAFE0001, 0x00010000);
+	EXPECT_EQ_HEX(space->ReadUnchecked_U32(0x80010000), 0xCAFE0001);
+	EXPECT_EQ_HEX(space->ReadUnchecked_U32(0xA0010000), 0xCAFE0001);
+	EXPECT_EQ_HEX(Memory::ReadUnchecked_U32(0x00010000), 0);
+
+	// The main CPU reaches the boot page through MMIO.
+	MMIO::Write(currentMIPS, 0xBFC00600, 4, 0x187);
+	EXPECT_EQ_HEX(space->ReadUnchecked_U32(0xBFC00600), 0x187);
+	space->WriteUnchecked_U32(0xFFFFFFFE, 0xBFC00700);
+	EXPECT_EQ_HEX(MMIO::Read(currentMIPS, 0xBFC00700, 4), 0xFFFFFFFE);
+
+	EXPECT_TRUE(space->IsValid4AlignedAddress(0x00000000));
+	EXPECT_TRUE(space->IsValid4AlignedAddress(0xA01FFFFC));
+	EXPECT_FALSE(space->IsValid4AlignedAddress(0x00200000));
+	EXPECT_FALSE(space->IsValid4AlignedAddress(0x40010000));
+	EXPECT_FALSE(space->IsValid4AlignedAddress(0x00000002));
+	EXPECT_TRUE(space->IsValid4AlignedAddress(0xBFC00FFC));
+	EXPECT_FALSE(space->IsValid4AlignedAddress(0xBFC01000));
+	EXPECT_TRUE(space->IsValid4AlignedAddress(0x88300000));
+	EXPECT_FALSE(Memory::g_mainSpace.IsValid4AlignedAddress(0x00000000));
+	EXPECT_FALSE(Memory::g_mainSpace.IsValid4AlignedAddress(0xBFC00000));
+
+	space->WriteBlockShadow(0x08800000, 5);
+	EXPECT_EQ_HEX(space->ReadBlockShadow(0x88800000), 5);
+	EXPECT_EQ_HEX(Memory::ReadBlockShadow(0x08800000), 0);
+	space->WriteBlockShadow(0x00000100, 6);
+	EXPECT_EQ_HEX(space->ReadBlockShadow(0x80000100), 6);
+	space->WriteBlockShadow(0x08800000, 0);
+	space->WriteBlockShadow(0x00000100, 0);
+
+	// From eDRAM: copy a word from shared RAM into eDRAM, and read it back through the uncached mirror.
+	auto sw = [](int rt, int rs, int imm) { return (0x2Bu << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF); };
+	const u32 code[] = {
+		MIPS_MAKE_LUI(MIPS_REG_T0, 0x0880),
+		MIPS_MAKE_LW(MIPS_REG_V0, MIPS_REG_T0, 0),
+		sw(MIPS_REG_V0, MIPS_REG_ZERO, 0x200),
+		MIPS_MAKE_LUI(MIPS_REG_T1, 0xA000),
+		MIPS_MAKE_LW(MIPS_REG_V1, MIPS_REG_T1, 0x200),
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(code); ++i)
+		space->WriteUnchecked_U32(code[i], 0x80000100 + (u32)i * 4);
+	{
+		MIPSState me;
+		me.space = space;
+		me.InitRegisters();
+		me.pc = 0x80000100;
+		for (size_t i = 0; i < ARRAY_SIZE(code); ++i)
+			MIPS_InterpretSingleStep(&me);
+		EXPECT_EQ_HEX(me.pc, 0x80000114);
+		EXPECT_EQ_HEX(me.r[MIPS_REG_V1], 0x12345678);
+		EXPECT_EQ_HEX(Memory::ReadUnchecked_U32(0x00010000), 0);
+	}
+
+	Memory::DestroyMESpace();
+	MMIO::Shutdown();
+	DestroyJitHarness();
+	return success;
+}
+
+static bool TestMeCoreOn(CPUCore core) {
+	Memory::g_PSPModel = PSP_MODEL_FAT;
+	SetupJitHarness();
+	PSP_CoreParameter().cpuCore = core;
+	MMIO::Init();
+	bool success = true;
+
+	if (!MeCore::Init()) {
+		printf("No Media Engine on this platform, skipping\n");
+		MMIO::Shutdown();
+		DestroyJitHarness();
+		return true;
+	}
+	MeCore::MEState *me = MeCore::g_meState;
+	EXPECT_EQ_INT(me->cpu.jit != nullptr, core != CPUCore::INTERPRETER);
+
+	// The classic homebrew ME code at 0xBFC00040 (pspsdk me/basic): count at 0xBFC00060, forever.
+	const u32 code[] = {
+		MIPS_MAKE_LUI(MIPS_REG_T1, 0xBFC0),
+		MIPS_MAKE_LW(MIPS_REG_T0, MIPS_REG_T1, 0x60),
+		MIPS_MAKE_ADDIU(MIPS_REG_T0, MIPS_REG_T0, 1),
+		(0x2Bu << 26) | (MIPS_REG_T1 << 21) | (MIPS_REG_T0 << 16) | 0x60,  // sw t0, 0x60(t1)
+		MIPS_MAKE_B(-4),
+		MIPS_MAKE_NOP(),
+	};
+	u8 *page = Memory::GetBootPage();
+	memcpy(page + 0x40, code, sizeof(code));
+	auto counter = [&]() { return *(u32_le *)(page + 0x60); };
+
+	// Held in reset, its clock still runs.
+	MeCore::RunFor(1000);
+	EXPECT_EQ_INT(counter(), 0);
+	EXPECT_EQ_INT((int)MeCore::GetTicks(), 1000);
+
+	// Released, through the reset stub to 0x40.
+	MeCore::SetReset(false);
+	EXPECT_EQ_HEX(me->cpu.pc, 0xBFC00000);
+	MeCore::RunFor(1000);
+	const u32 count = counter();
+	EXPECT_TRUE(count > 100);
+	EXPECT_TRUE(me->cpu.pc >= 0xBFC00040 && me->cpu.pc < 0xBFC00058);
+	EXPECT_TRUE(MeCore::GetTicks() >= 2000 && MeCore::GetTicks() < 2010);
+
+	// Saved and loaded.
+	struct State {
+		void DoState(PointerWrap &p) {
+			CoreTiming::DoState(p);
+			MeCore::DoState(p);
+		}
+	} state;
+	std::vector<u8> saved;
+	me->cpu.space->WriteUnchecked_U32(0xCAFE0001, 0x80001000);
+	const u32 pc = me->cpu.pc;
+	EXPECT_EQ_INT(CChunkFileReader::MeasureAndSavePtr(state, &saved), CChunkFileReader::ERROR_NONE);
+	me->cpu.space->WriteUnchecked_U32(0, 0x80001000);
+	MeCore::RunFor(100);
+	std::string error;
+	EXPECT_EQ_INT(CChunkFileReader::LoadPtr(saved.data(), saved.size(), state, &error), CChunkFileReader::ERROR_NONE);
+	me = MeCore::g_meState;
+	EXPECT_EQ_HEX(me->cpu.pc, pc);
+	EXPECT_EQ_HEX(me->cpu.space->ReadUnchecked_U32(0x80001000), 0xCAFE0001);
+
+	// COP0's control registers, which the ME's exception code keeps state in.
+	me->cpu.r[MIPS_REG_V0] = 0x12345678;
+	me->cpu.space->WriteUnchecked_U32(0x40C27000, 0x80002000);  // ctc0 v0, $14
+	me->cpu.space->WriteUnchecked_U32(0x40437000, 0x80002004);  // cfc0 v1, $14
+	me->cpu.pc = 0x80002000;
+	MIPS_InterpretSingleStep(&me->cpu);
+	MIPS_InterpretSingleStep(&me->cpu);
+	EXPECT_EQ_HEX(me->cpu.r[MIPS_REG_V1], 0x12345678);
+
+	// Back in reset, it stops.
+	MeCore::SetReset(true);
+	const u32 stopped = counter();
+	MeCore::RunFor(1000);
+	EXPECT_EQ_INT(counter(), stopped);
+
+	MeCore::Shutdown();
+	MMIO::Shutdown();
+	DestroyJitHarness();
+	return success;
+}
+
+bool TestMeCore() {
+	// The ME runs on the interpreter, the IR interpreter, or the native JIT where it can.
+	return TestMeCoreOn(CPUCore::INTERPRETER) && TestMeCoreOn(CPUCore::IR_INTERPRETER) && TestMeCoreOn(CPUCore::JIT);
+}
+
+// The main CPU releases the ME, which waits in halt for the main CPU's soft interrupt, and answers
+// each one with its own.
+static bool TestMeInterruptsOn(CPUCore core) {
+	Memory::g_PSPModel = PSP_MODEL_FAT;
+	SetupJitHarness();
+	PSP_CoreParameter().cpuCore = core;
+	MMIO::Init();
+	bool success = true;
+
+	if (!MeCore::Init()) {
+		printf("No Media Engine on this platform, skipping\n");
+		MMIO::Shutdown();
+		DestroyJitHarness();
+		return true;
+	}
+	MeCore::MEState *me = MeCore::g_meState;
+	EXPECT_EQ_INT(me->cpu.jit != nullptr, core != CPUCore::INTERPRETER);
+
+	auto assemble = [&](u32 addr, const std::vector<const char *> &lines) {
+		for (const char *line : lines) {
+			std::string error;
+			if (!MipsAssembleOpcode(line, currentDebugMIPS, addr, &error)) {
+				printf("ERROR: %s: %s\n", line, error.c_str());
+				success = false;
+			}
+			addr += 4;
+		}
+	};
+	// Shared RAM, which the ME runs from too.
+	const u32 code = 0x08900000;
+	assemble(code, {
+		"lui k0, 0x0890",
+		"addiu k0, k0, 0x100",
+		"mtc0 k0, $25",          // EBase: the handler
+		"lui k1, 0xBC30",
+		"lui k0, 0x8000",
+		"sw k0, 8(k1)",          // the soft interrupt reaches the ME
+		"ori k0, zero, 0x401",
+		"mtc0 k0, $12",          // IM2, IE
+		"nop",
+		"nop",                   // 0x08900024: halt, which armips doesn't know
+		"j 0x08900024",
+		"nop",
+	});
+	assemble(code + 0x100, {
+		"lui k1, 0xBC30",
+		"lui k0, 0x8000",
+		"sw k0, 0(k1)",          // acknowledged
+		"lui k1, 0x0890",
+		"lw k0, 0x200(k1)",
+		"addiu k0, k0, 1",
+		"sw k0, 0x200(k1)",
+		"lui k1, 0xBC10",
+		"ori k0, zero, 1",
+		"sw k0, 0x44(k1)",       // interrupts the main CPU
+		"eret",
+	});
+	Memory::WriteUnchecked_U32(0x70000000, code + 0x24);
+	// From the reset vector's 0x40.
+	u8 *page = Memory::GetBootPage();
+	const u32 jump[] = { MIPS_MAKE_LUI(MIPS_REG_T0, 0x0890), 0x01000008 /* jr t0 */, MIPS_MAKE_NOP() };
+	memcpy(page + 0x40, jump, sizeof(jump));
+	auto counter = [&]() { return Memory::ReadUnchecked_U32(code + 0x200); };
+
+	MMIO::Write(&mipsr4k, 0xBC10004C, 4, 0x04);
+	MMIO::Write(&mipsr4k, 0xBC10004C, 4, 0x00);
+	EXPECT_FALSE(me->inReset);
+	MeCore::RunFor(2000);
+	EXPECT_TRUE(me->halted);
+	EXPECT_EQ_HEX(me->cpu.pc, code + 0x28);
+	EXPECT_EQ_INT(counter(), 0);
+
+	for (int i = 1; i <= 2; ++i) {
+		MMIO::Write(&mipsr4k, 0xBC100044, 4, 1);
+		MeCore::RunFor(2000);
+		EXPECT_EQ_INT(counter(), i);
+		EXPECT_TRUE(me->halted);
+		EXPECT_EQ_HEX(me->intcRaised, 0);
+		EXPECT_EQ_HEX(me->cpu.cop0[12] & 2, 0);
+	}
+	EXPECT_TRUE(CoreTiming::GetScheduledEventsSummary().find("MeIntr") != std::string::npos);
+
+	// The mutex: each CPU only gets it while the other doesn't have it.
+	MMIO::Write(&mipsr4k, 0xBC100048, 4, 1);
+	MMIO::Write(&me->cpu, 0xBC100048, 4, 2);
+	EXPECT_EQ_HEX(MMIO::Read(&me->cpu, 0xBC100048, 4), 1);
+	MMIO::Write(&mipsr4k, 0xBC100048, 4, 0);
+	MMIO::Write(&me->cpu, 0xBC100048, 4, 2);
+	EXPECT_EQ_HEX(MMIO::Read(&mipsr4k, 0xBC100048, 4), 2);
+
+	// The main CPU has its own interrupt controller at the same address.
+	EXPECT_EQ_HEX(MMIO::Read(&mipsr4k, 0xBC300008, 4), MMIO::UNHANDLED_READ);
+	EXPECT_EQ_HEX(MMIO::Read(&me->cpu, 0xBC300008, 4), 0x80000000);
+
+	// Count doesn't run on the ME.
+	MeCore::WriteCop0(9, 1234);
+	MeCore::RunFor(1000);
+	EXPECT_EQ_INT(MeCore::ReadCop0(9), 1234);
+	EXPECT_TRUE(me->halted);
+
+	// Reset again.
+	MMIO::Write(&mipsr4k, 0xBC10004C, 4, 0x04);
+	EXPECT_TRUE(me->inReset);
+
+	MeCore::Shutdown();
+	MMIO::Shutdown();
+	DestroyJitHarness();
+	return success;
+}
+
+bool TestMeInterrupts() {
+	// The ME runs on the interpreter, the IR interpreter, or the native JIT where it can.
+	return TestMeInterruptsOn(CPUCore::INTERPRETER) && TestMeInterruptsOn(CPUCore::IR_INTERPRETER) && TestMeInterruptsOn(CPUCore::JIT);
+}
+
+// The ME skips the rest of a slice spent polling for the main CPU, and only then.
+static bool TestMeWaitOn(CPUCore core) {
+	Memory::g_PSPModel = PSP_MODEL_FAT;
+	SetupJitHarness();
+	PSP_CoreParameter().cpuCore = core;
+	MMIO::Init();
+	bool success = true;
+
+	if (!MeCore::Init()) {
+		printf("No Media Engine on this platform, skipping\n");
+		MMIO::Shutdown();
+		DestroyJitHarness();
+		return true;
+	}
+	MeCore::MEState *me = MeCore::g_meState;
+
+	const u32 code = 0x08900000;
+	const u32 flag = code + 0x200;
+	const u32 marker = code + 0x204;
+	const u32 heartbeat = code + 0x208;
+	const char *lines[] = {
+		"lui t0, 0x0890",
+		"lw t1, 0x200(t0)",      // 0x08900004: waits for the flag
+		"beq t1, zero, 0x08900004",
+		"nop",
+		"ori t2, zero, 0x1234",
+		"sw t2, 0x204(t0)",
+		"lui t3, 0x0010",        // then counts down, which isn't waiting
+		"addiu t3, t3, -1",      // 0x0890001C
+		"bne t3, zero, 0x0890001C",
+		"nop",
+		"lw t4, 0x208(t0)",      // 0x08900028: and beats, which isn't either
+		"addiu t4, t4, 1",
+		"sw t4, 0x208(t0)",
+		"j 0x08900028",
+		"nop",
+	};
+	u32 addr = code;
+	for (const char *line : lines) {
+		std::string error;
+		if (!MipsAssembleOpcode(line, currentDebugMIPS, addr, &error)) {
+			printf("ERROR: %s: %s\n", line, error.c_str());
+			success = false;
+		}
+		addr += 4;
+	}
+	const u32 jump[] = { MIPS_MAKE_LUI(MIPS_REG_T0, 0x0890), 0x01000008 /* jr t0 */, MIPS_MAKE_NOP() };
+	memcpy(Memory::GetBootPage() + 0x40, jump, sizeof(jump));
+
+	MeCore::SetReset(false);
+	MeCore::RunFor(100000);
+	EXPECT_TRUE(me->waiting);
+	EXPECT_EQ_HEX(me->cpu.pc, code + 4);
+	EXPECT_TRUE(MeCore::GetTicks() >= 100000 && MeCore::GetTicks() < 100010);
+
+	Memory::WriteUnchecked_U32(1, flag);
+	MeCore::RunFor(100000);
+	EXPECT_FALSE(me->waiting);
+	EXPECT_EQ_HEX(Memory::ReadUnchecked_U32(marker), 0x1234);
+	const u32 left = me->cpu.r[MIPS_REG_T3];
+	EXPECT_TRUE(left > 0 && left < 0x100000 - 1000);
+
+	MeCore::RunFor(10000000);
+	EXPECT_EQ_INT(me->cpu.r[MIPS_REG_T3], 0);
+	EXPECT_FALSE(me->waiting);
+	EXPECT_TRUE(Memory::ReadUnchecked_U32(heartbeat) > 1000);
+
+	MeCore::Shutdown();
+	MMIO::Shutdown();
+	DestroyJitHarness();
+	return success;
+}
+
+bool TestMeWait() {
+	return TestMeWaitOn(CPUCore::INTERPRETER) && TestMeWaitOn(CPUCore::IR_INTERPRETER) && TestMeWaitOn(CPUCore::JIT);
+}
+
+// DMACplus moves data between the ME's eDRAM and main memory, following linked list items.
+bool TestMeDmacplus() {
+	Memory::g_PSPModel = PSP_MODEL_FAT;
+	SetupJitHarness();
+	MMIO::Init();
+	bool success = true;
+
+	if (!MeCore::Init()) {
+		printf("No Media Engine on this platform, skipping\n");
+		MMIO::Shutdown();
+		DestroyJitHarness();
+		return true;
+	}
+	const Memory::AddressSpace *space = MeCore::g_meState->cpu.space;
+	for (u32 i = 0; i < 0x2000; i += 4)
+		space->WriteUnchecked_U32(0xA0000000 | i, 0x80000000 + i);
+
+	// ME to main CPU (channel 5): 0x1000 bytes in 16-byte units, then 0x1000 more from the list.
+	auto control = [](bool srcME, bool dstME, u32 widthBit, u32 count) {
+		return (dstME ? 1U << 25 : 0) | (srcME ? 1U << 24 : 0) | (widthBit << 21) | (widthBit << 18) | (1U << 15) | (1U << 12) | count;
+	};
+	const u32 lli = 0x08900000;
+	const u32 item[5] = { 0x1000, 0x08A01000, 0, control(true, false, 2, 0x400), 1 };
+	for (int i = 0; i < 5; ++i)
+		Memory::WriteUnchecked_U32(item[i], lli + i * 4);
+	MMIO::Write(&mipsr4k, 0xBC8001B0, 4, 0);
+	MMIO::Write(&mipsr4k, 0xBC8001A0, 4, 0);
+	MMIO::Write(&mipsr4k, 0xBC8001A4, 4, 0x48A00000);
+	MMIO::Write(&mipsr4k, 0xBC8001A8, 4, lli);
+	MMIO::Write(&mipsr4k, 0xBC8001AC, 4, control(true, false, 4, 0x100) | 0x80000000);
+	MMIO::Write(&mipsr4k, 0xBC8001B0, 4, 1);
+	EXPECT_EQ_HEX(MMIO::Read(&mipsr4k, 0xBC8001B0, 4), 0);
+	EXPECT_EQ_HEX(Memory::ReadUnchecked_U32(0x08A00000), 0xA0000000);
+	EXPECT_EQ_HEX(Memory::ReadUnchecked_U32(0x08A01FFC), 0xA0001FFC);
+	EXPECT_EQ_HEX(MMIO::Read(&mipsr4k, 0xBC800004, 4), 1 << 5);
+	MMIO::Write(&mipsr4k, 0xBC800008, 4, 1 << 5);
+	EXPECT_EQ_HEX(MMIO::Read(&mipsr4k, 0xBC800004, 4), 0);
+
+	// And back (channel 4), to further into the eDRAM.
+	MMIO::Write(&mipsr4k, 0xBC800180, 4, 0x08A00000);
+	MMIO::Write(&mipsr4k, 0xBC800184, 4, 0x10000);
+	MMIO::Write(&mipsr4k, 0xBC800188, 4, 0);
+	MMIO::Write(&mipsr4k, 0xBC80018C, 4, control(false, true, 2, 0x800));
+	MMIO::Write(&mipsr4k, 0xBC800190, 4, 1);
+	EXPECT_EQ_HEX(space->ReadUnchecked_U32(0x80011FFC), 0xA0001FFC);
+
+	// Colour space conversion: a planar (VME) 32x32 grey frame to 8888, with the default matrix.
+	for (u32 i = 0; i < 32 * 32; ++i)
+		space->WriteUnchecked_U8(128, 0x80020000 + i);
+	for (u32 i = 0; i < 16 * 16 * 2; ++i)
+		space->WriteUnchecked_U8(128, 0x80030000 + i);
+	const u32 csc[] = {
+		0x120, 0x20000, 0x128, 0x20000 + 32 * 16, 0x130, 0x30000, 0x134, 0x30000 + 16 * 8,
+		0x138, 0x30000 + 16 * 16, 0x13C, 0x30000 + 16 * 24,
+		0x140, (2 << 16) | (2 << 8) | (1 << 1) | 1,
+		0x144, 0x48B00000, 0x148, 0x48B00000 + 64 * 16 * 4,
+		0x14C, (64 << 8) | 1,
+		0x150, (0x0CC << 20) | 0x095, 0x154, (0x398 << 20) | (0x3CE << 10) | 0x095, 0x158, (0x102 << 10) | 0x095,
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(csc); i += 2)
+		MMIO::Write(&mipsr4k, 0xBC800000 + csc[i], 4, csc[i + 1]);
+	MMIO::Write(&mipsr4k, 0xBC800160, 4, 1);
+	EXPECT_EQ_HEX(MMIO::Read(&mipsr4k, 0xBC800160, 4) & 1, 0);
+	EXPECT_EQ_HEX(Memory::ReadUnchecked_U32(0x08B00000), 0x828282);
+	EXPECT_EQ_HEX(Memory::ReadUnchecked_U32(0x08B00000 + 64 * 31 * 4 + 31 * 4), 0x828282);
+
+	MeCore::Shutdown();
+	MMIO::Shutdown();
 	DestroyJitHarness();
 	return success;
 }
@@ -476,7 +1108,7 @@ bool TestJitReplacementHooks() {
 //                           runs on the instructions being worked on. "dot" is the dot products
 //                           and the prefixes. Without PPSSPP_CPUFUZZ_CLASSES, the class is "v"
 //                           ("vr" for "dot": r is a run of vdots the IR batches). b adds forward
-//                           conditional branches.
+//                           conditional branches, d those and jumps, also in delay slots.
 
 namespace {
 
@@ -682,29 +1314,47 @@ struct FuzzCase {
 	FuzzState init;
 };
 
+// A branch at index from to index target. With jumps, also j/jal, likely links and the FPU and VFPU
+// branches.
+static u32 MakeFuzzBranch(FuzzRng &rng, int from, int target, bool jumps) {
+	const u32 offset = (u32)(target - (from + 1)) & 0xFFFF;
+	const u32 rs = 1 + rng.Below(31), rt = rng.Chance(30) ? 0 : 1 + rng.Below(31);
+	switch (rng.Below(jumps ? 10 : 6)) {
+	case 0: return (0x04 << 26) | (rs << 21) | (rt << 16) | offset;  // beq
+	case 1: return (0x05 << 26) | (rs << 21) | (rt << 16) | offset;  // bne
+	case 2: return ((rng.Chance(50) ? 0x06 : 0x07) << 26) | (rs << 21) | offset;  // blez, bgtz
+	case 3: return (0x01 << 26) | (rs << 21) | (rng.Below(2) << 16) | offset;  // bltz, bgez
+	case 4: return ((rng.Chance(50) ? 0x14 : 0x15) << 26) | (rs << 21) | (rt << 16) | offset;  // beql, bnel
+	case 5: return (0x01 << 26) | (rs << 21) | ((rng.Chance(50) ? 0x10 : 0x11) << 16) | offset;  // bltzal, bgezal
+	case 6: return (0x01 << 26) | (rs << 21) | ((rng.Chance(50) ? 0x12 : 0x13) << 16) | offset;  // bltzall, bgezall
+	case 7: return 0x45000000 | (rng.Below(4) << 16) | offset;  // bc1f, bc1t, bc1fl, bc1tl
+	case 8: return 0x49000000 | (rng.Below(8) << 18) | (rng.Below(4) << 16) | offset;  // bvf, bvt, bvfl, bvtl
+	default: {
+		const u32 addr = PSP_GetUserMemoryBase() + FUZZ_CODE_OFFSET + target * 4;
+		return ((rng.Chance(50) ? 0x02 : 0x03) << 26) | ((addr >> 2) & 0x03FFFFFF);  // j, jal
+	}
+	}
+}
+
 // Turns some instructions into conditional branches forward, to a later instruction or the end, so
-// every case still finishes. Never two in a row, so each delay slot is an ordinary instruction.
-static void AddFuzzBranches(FuzzRng &rng, std::vector<u32> &code) {
+// every case still finishes. Without delaySlots, never two in a row, so each delay slot is an
+// ordinary instruction. With it, the delay slot is sometimes a branch or jump too, and jumps are in.
+static void AddFuzzBranches(FuzzRng &rng, std::vector<u32> &code, bool delaySlots) {
 	const int n = (int)code.size();
 	for (int i = 0; i + 1 < n; i++) {
 		if (!rng.Chance(20))
 			continue;
 		const int target = i + 2 + (int)rng.Below(n - i - 1);  // up to n, the terminator
-		const u32 offset = (u32)(target - (i + 1)) & 0xFFFF;
-		const u32 rs = 1 + rng.Below(31), rt = rng.Chance(30) ? 0 : 1 + rng.Below(31);
-		u32 op;
-		switch (rng.Below(6)) {
-		case 0: op = (0x04 << 26) | (rs << 21) | (rt << 16); break;  // beq
-		case 1: op = (0x05 << 26) | (rs << 21) | (rt << 16); break;  // bne
-		case 2: op = ((rng.Chance(50) ? 0x06 : 0x07) << 26) | (rs << 21); break;  // blez, bgtz
-		case 3: op = (0x01 << 26) | (rs << 21) | (rng.Below(2) << 16); break;  // bltz, bgez
-		case 4: op = ((rng.Chance(50) ? 0x14 : 0x15) << 26) | (rs << 21) | (rt << 16); break;  // beql, bnel
-		default: op = (0x01 << 26) | (rs << 21) | ((rng.Chance(50) ? 0x10 : 0x11) << 16); break;  // bltzal, bgezal
-		}
-		code[i] = op | offset;
-		// The delay slot mustn't be a branch.
-		if (MIPSGetInfo(MIPSOpcode(code[i + 1])) & (IS_CONDBRANCH | IS_JUMP))
+		code[i] = MakeFuzzBranch(rng, i, target, delaySlots);
+		// The inner one's own delay slot (i + 2) has to be before the terminator.
+		if (delaySlots && i + 2 < n && rng.Chance(50)) {
+			const int innerTarget = i + 3 + (int)rng.Below(n - i - 2);
+			code[i + 1] = MakeFuzzBranch(rng, i + 1, innerTarget, true);
+			// Its delay slot stays an ordinary instruction.
+			i++;
+		} else if (MIPSGetInfo(MIPSOpcode(code[i + 1])) & (IS_CONDBRANCH | IS_JUMP)) {
 			code[i + 1] = 0;
+		}
 		i++;
 	}
 }
@@ -809,8 +1459,9 @@ static FuzzCase GenerateFuzzCase(u64 seed, const char *classes, const std::vecto
 		else
 			c.code.push_back(GenerateFuzzOp(rng, classes));
 	}
-	if (strchr(classes, 'b'))
-		AddFuzzBranches(rng, c.code);
+	const bool delaySlots = strchr(classes, 'd') != nullptr;
+	if (strchr(classes, 'b') || delaySlots)
+		AddFuzzBranches(rng, c.code, delaySlots);
 	if (!codeOverride.empty()) {
 		c.code = codeOverride;
 	}
@@ -836,8 +1487,8 @@ static void RunFuzzCase(const std::vector<u32> &code, const FuzzState &init, Fuz
 	for (int i = 0; i < FUZZ_MAX_INSTRS; ++i) {
 		Memory::WriteUnchecked_U32(MIPS_MAKE_NOP(), addr + 12 + i * 4);
 	}
-	if (MIPSComp::jit && !keepCache) {
-		MIPSComp::jit->ClearCache();
+	if (mipsr4k.jit && !keepCache) {
+		mipsr4k.jit->ClearCache();
 	}
 
 	MIPSState *mips = currentMIPS;
@@ -850,8 +1501,8 @@ static void RunFuzzCase(const std::vector<u32> &code, const FuzzState &init, Fuz
 	mips->lo = init.lo;
 	mips->fcr31 = init.fcr31;
 	// As a thread switch does, or a JIT keeps converting in the previous case's rounding mode.
-	if (MIPSComp::jit) {
-		MIPSComp::jit->UpdateFCR31();
+	if (mipsr4k.jit) {
+		mipsr4k.jit->UpdateFCR31();
 	}
 	mips->fpcond = init.fpcond;
 	mips->llBit = 0;
@@ -866,8 +1517,8 @@ static void RunFuzzCase(const std::vector<u32> &code, const FuzzState &init, Fuz
 	}
 	out->cycles = (u32)(g_terminatorTicks - startTicks);
 
-	if (g_fuzzPrintBlocks && MIPSComp::jit) {
-		JitBlockCacheDebugInterface *blocks = MIPSComp::jit->GetBlockCacheDebugInterface();
+	if (g_fuzzPrintBlocks && mipsr4k.jit) {
+		JitBlockCacheDebugInterface *blocks = mipsr4k.jit->GetBlockCacheDebugInterface();
 		for (int i = 0; i < blocks->GetNumBlocks(); i++) {
 			if (!blocks->IsValidBlock(i))
 				continue;
@@ -1170,6 +1821,26 @@ bool TestCPUEquivalence() {
 	if (!classes || !classes[0]) {
 		classes = g_fuzzOps.empty() ? "aaiffvvvmmr" : (!strcmp(getenv("PPSSPP_CPUFUZZ_OPS"), "dot") ? "vr" : "v");
 	}
+	// A prefix nothing matches isn't generated, and one alone gives empty cases, which all agree (slowly, as
+	// each instruction is given up on after many tries). vtfm is such a one: the name is v(h)tfm.
+	{
+		const std::vector<std::string> allOps = g_fuzzOps;
+		bool allMatch = true;
+		for (const std::string &prefix : allOps) {
+			g_fuzzOps = { prefix };
+			FuzzRng probe(1);
+			if (GenerateFuzzOp(probe, classes) == 0) {
+				printf("PPSSPP_CPUFUZZ_OPS: no instruction of classes \"%s\" has a name starting with \"%s\" (the names are those in MIPSTables.cpp, like v(h)tfm)\n", classes, prefix.c_str());
+				allMatch = false;
+			}
+		}
+		g_fuzzOps = allOps;
+		if (!allMatch) {
+			DestroyJitHarness();
+			g_Config.bSkipDeadbeefFilling = oldSkipDeadbeef;
+			return false;
+		}
+	}
 	std::vector<u32> codeOverride;
 	const char *codeSeedStr = getenv("PPSSPP_CPUFUZZ_CODE_SEED");
 	const u64 codeSeed = codeSeedStr ? strtoull(codeSeedStr, nullptr, 10) : 0;
@@ -1199,9 +1870,11 @@ bool TestCPUEquivalence() {
 	};
 	const int numCores = (int)ARRAY_SIZE(cores);
 
+	bool skipped[ARRAY_SIZE(cores)]{};
 	std::vector<FuzzState> results((size_t)count * numCores);
 	for (int c = 0; c < numCores; ++c) {
-		if (c > 0 && skipCores && strchr(skipCores, '0' + c)) {
+		skipped[c] = c > 0 && skipCores && strchr(skipCores, '0' + c);
+		if (skipped[c]) {
 			for (int i = 0; i < count; ++i) {
 				results[(size_t)i * numCores + c] = results[(size_t)i * numCores];
 			}
@@ -1285,6 +1958,10 @@ bool TestCPUEquivalence() {
 
 	bool success = true;
 	for (int c = 1; c < numCores; ++c) {
+		if (skipped[c]) {
+			printf("%s: skipped\n", CoreName(cores[c]));
+			continue;
+		}
 		printf("%s: %d of %d cases differ from the interpreter\n", CoreName(cores[c]), failures[c], count);
 		if (failures[c]) {
 			success = false;
@@ -1454,6 +2131,7 @@ bool TestVFPUDotJit() {
 			return bits;
 		};
 		printf("%s\n", name);
+		fflush(stdout);
 		return ForEachVFPUDotTestCase([&](const float a[4], const float b[4]) {
 			float operands[8];
 			memcpy(operands, a, sizeof(float) * 4);
@@ -1547,6 +2225,102 @@ bool TestVFPUDotJit() {
 		code.FlushIcache();
 		code.EndWrite();
 		if (!check(lsx ? "LSX" : "scalar", (DotFunc)start))
+			success = false;
+	}
+	code.FreeCodeSpace();
+#elif PPSSPP_ARCH(ARM64)
+	using namespace Arm64Gen;
+	using namespace MIPSComp;
+	// The multi-dot routine, called as the JIT does: the terms in q0-q3 (lane k of each for output
+	// k), the vector in q4, the result in q0. Each output is checked against the reference over the
+	// last four test cases' first vectors, with the case's second vector, at every term count.
+	typedef void (*MultiDotFunc)(const float *in, float *out, MIPSState *ctx);
+	ARM64CodeBlock code;
+	code.AllocCodeSpace(0x10000);
+	ARM64FloatEmitter fp(&code);
+
+	// The single dot routine, called as the JIT does: the operands in q0 and q1, the result in w1.
+	{
+		code.BeginWrite(0x2000);
+		// ctx has to survive the C call on the inf and NaN path, as the JIT's (x27) does.
+		const u8 *special = GenerateArm64VfpuDotSpecial(&code, &fp, X27);
+		const u8 *routine = GenerateArm64VfpuDotCall(&code, &fp, X27, special);
+		const u8 *start = code.AlignCode16();
+		code.STP(INDEX_PRE, X29, X30, SP, -16);
+		code.STP(INDEX_PRE, X27, X28, SP, -16);
+		code.MOVP2R(X27, &mipsr4k);
+		// Whatever the routine reads before writing is garbage.
+		for (int i = 2; i < 7; i++)
+			fp.MVNI(32, (ARM64Reg)(Q0 + i), 0);
+		fp.LDP(128, INDEX_SIGNED, Q0, Q1, X0, 0);
+		code.BL(routine);
+		fp.FMOV(S0, W1);
+		code.LDP(INDEX_POST, X27, X28, SP, 16);
+		code.LDP(INDEX_POST, X29, X30, SP, 16);
+		(code.RET)();  // RET is a macro in UnitTest.h.
+		code.FlushIcache();
+		code.EndWrite();
+		if (!check("ARM64 dot", (DotFunc)start))
+			success = false;
+	}
+	for (int terms = 2; terms <= 4; terms++) {
+		code.BeginWrite(0x2000);
+		const u8 *routine = GenerateArm64VfpuMultiDot(&code, &fp, X9, terms);
+		const u8 *start = code.AlignCode16();
+		code.STP(INDEX_PRE, X29, X30, SP, -16);
+		code.MOV(X9, X2);
+		// Whatever the routine reads before writing is garbage.
+		for (int i = 5; i < 32; i++) {
+			if (i < 8 || i >= 16)
+				fp.MVNI(32, (ARM64Reg)(Q0 + i), 0);
+		}
+		fp.LDP(128, INDEX_SIGNED, Q0, Q1, X0, 0);
+		fp.LDP(128, INDEX_SIGNED, Q2, Q3, X0, 32);
+		fp.LDR(128, INDEX_UNSIGNED, Q4, X0, 64);
+		code.BL(routine);
+		fp.STR(128, INDEX_UNSIGNED, Q0, X1, 0);
+		code.LDP(INDEX_POST, X29, X30, SP, 16);
+		(code.RET)();  // RET is a macro in UnitTest.h.
+		code.FlushIcache();
+		code.EndWrite();
+		const MultiDotFunc fn = (MultiDotFunc)start;
+
+		printf("ARM64 multi-dot, %d terms\n", terms);
+		float history[4][4]{};
+		int next = 0;
+		auto toBits = [](float f) {
+			u32 bits;
+			memcpy(&bits, &f, sizeof(bits));
+			return bits;
+		};
+		const bool ok = ForEachVFPUDotTestCase([&](const float a[4], const float b[4]) {
+			memcpy(history[next], a, sizeof(history[next]));
+			next = (next + 1) & 3;
+			alignas(16) float in[20]{};
+			for (int k = 0; k < 4; k++) {
+				for (int i = 0; i < terms; i++)
+					in[i * 4 + k] = history[k][i];
+			}
+			for (int i = 0; i < terms; i++)
+				in[16 + i] = b[i];
+			alignas(16) float out[4];
+			fn(in, out, &mipsr4k);
+			for (int k = 0; k < 4; k++) {
+				float x[4]{}, y[4]{};
+				for (int i = 0; i < terms; i++) {
+					x[i] = history[k][i];
+					y[i] = b[i];
+				}
+				const u32 expected = toBits(vfpu_dot_reference(x, y));
+				if (toBits(out[k]) != expected) {
+					printf("output %d: (%08x %08x %08x %08x) . (%08x %08x %08x %08x) = %08x, expected %08x\n", k,
+						toBits(x[0]), toBits(x[1]), toBits(x[2]), toBits(x[3]), toBits(y[0]), toBits(y[1]), toBits(y[2]), toBits(y[3]), toBits(out[k]), expected);
+					return false;
+				}
+			}
+			return true;
+		});
+		if (!ok)
 			success = false;
 	}
 	code.FreeCodeSpace();

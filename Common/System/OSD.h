@@ -50,6 +50,8 @@ ENUM_CLASS_BITOPS(OSDMessageFlags);
 // Data holder for on-screen messages.
 class OnScreenDisplay {
 public:
+	~OnScreenDisplay();
+
 	// If you specify 0.0f as duration, a duration will be chosen automatically depending on type.
 	void Show(OSDType type, std::string_view text, float duration_s = 0.0f, const char *id = nullptr) {
 		Show(type, text, "", duration_s, id);
@@ -84,6 +86,9 @@ public:
 	// Call every frame to keep the sidebar visible. Otherwise it'll fade out.
 	void NudgeIngameNotifications();
 	float IngameAlpha() const;
+	// Shows the in-game notifications outside a game too, for testing how they look.
+	void SetPretendIngame(bool pretend) { pretendIngame_ = pretend; }
+	bool PretendIngame() const { return pretendIngame_; }
 
 	// Fades out everything related to achievements. Should be used on game shutdown.
 	void ClearAchievementStuff();
@@ -128,6 +133,7 @@ private:
 	std::mutex mutex_;
 
 	double sideBarShowTime_ = 0.0;
+	bool pretendIngame_ = false;
 };
 
 extern OnScreenDisplay g_OSD;

@@ -79,11 +79,6 @@ if(CMAKE_SYSTEM_PROCESSOR)
 	endif()
 endif()
 
-# the libraries in the ffmpeg/ directory are not compatible with mingw
-if(MINGW AND NOT USE_SYSTEM_FFMPEG AND NOT BUILD_BUNDLED_FFMPEG)
-	set(USE_SYSTEM_FFMPEG ON)
-endif()
-
 if(NOT ANDROID AND NOT IOS)
 	if(ARM_DEVICE OR SIMULATOR)
 		set(USING_EGL ON)
@@ -116,9 +111,6 @@ if(CMAKE_CXX_COMPILER MATCHES "webos" OR
 endif()
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/Modules)
-if(NOT IOS)
-	list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/sdl)
-endif()
 
 include(CheckCXXSourceCompiles)
 include(GNUInstallDirs)
@@ -158,6 +150,14 @@ if(IOS)
 	set(CMAKE_XCODE_GENERATE_SCHEME NO)
 	set(CMAKE_XCODE_SCHEME_ENABLE_GPU_API_VALIDATION FALSE)
 	set(CMAKE_XCODE_SCHEME_ENABLE_GPU_FRAME_CAPTURE_MODE DISABLED)
+	if(CMAKE_GENERATOR STREQUAL "Xcode")
+		# CMake hardcodes the scheme's Archive action to Release, so Release is what we archive.
+		# Give it full debug info, for the dSYM (the installed binary is still stripped).
+		add_compile_options($<$<CONFIG:Release>:-g>)
+		# Archiving strips every target, which takes the debug info out of the static libraries before
+		# the app links them, leaving the dSYM with only the app's own files. The app target turns it back on.
+		set(CMAKE_XCODE_ATTRIBUTE_STRIP_INSTALLED_PRODUCT NO)
+	endif()
 	if(IOS_APP_STORE)
 		add_compile_definitions(PPSSPP_PLATFORM_IOS_APP_STORE)
 		message("iOS App Store build")
@@ -180,6 +180,7 @@ option(USING_EGL "Set to ON if target environment uses EGL" ${USING_EGL})
 option(USING_FBDEV "Set to ON if target environment uses fbdev (eg. Pandora)" ${USING_FBDEV})
 option(USING_GLES2 "Set to ON if target device uses OpenGL ES 2.0" ${USING_GLES2})
 option(USING_X11_VULKAN "Set to OFF if target environment doesn't use X11 for Vulkan" ON)
+option(PPSSPP_NO_X11 "Set to ON if target environment has no X11 headers (SDL/EGL)" OFF)
 option(USE_WAYLAND_WSI "Enable or disable Wayland WSI support for Vulkan" ON)
 option(USE_VULKAN_DISPLAY_KHR "Enable or disable full screen display of Vulkan" ${USE_VULKAN_DISPLAY_KHR})
 # :: Frontends
@@ -198,7 +199,6 @@ option(USE_DISCORD "Build with Discord support" ON)
 option(USE_MINIUPNPC "Build with miniUPnPc support" ON)
 option(USE_SYSTEM_SNAPPY "Dynamically link against system snappy" ${USE_SYSTEM_SNAPPY})
 option(USE_SYSTEM_FFMPEG "Dynamically link against system FFMPEG" ${USE_SYSTEM_FFMPEG})
-option(BUILD_BUNDLED_FFMPEG "Build bundled ffmpeg module" ${BUILD_BUNDLED_FFMPEG})
 option(USE_SYSTEM_FREETYPE "Dynamically link against system freetype" ${USE_SYSTEM_FREETYPE})
 option(USE_SYSTEM_LIBCHDR "Dynamically link against system libchdr" ${USE_SYSTEM_LIBCHDR})
 option(USE_SYSTEM_LIBZIP "Dynamically link against system libzip" ${USE_SYSTEM_LIBZIP})
@@ -224,6 +224,17 @@ endif()
 
 if(USE_SYSTEM_MINIUPNPC)
 	add_compile_definitions(USE_SYSTEM_MINIUPNPC)
+endif()
+
+# FFmpeg is built from the sources in ext/ffmpeg (see its README.md), unless the system's or one in
+# FFMPEG_DIR is asked for.
+if(USE_FFMPEG AND NOT USE_SYSTEM_FFMPEG AND NOT FFMPEG_DIR)
+	set(BUILD_BUNDLED_FFMPEG ON)
+	# First on the include path, ahead of any other FFmpeg's headers that come along with another
+	# library's include directory (Homebrew's, for one).
+	include_directories(BEFORE ext/ffmpeg)
+else()
+	set(BUILD_BUNDLED_FFMPEG OFF)
 endif()
 
 if(WEBOS)
@@ -267,6 +278,29 @@ if(LIBRETRO)
 		add_compile_options(-fPIC)
 	endif()
 	add_compile_definitions(HAVE_LIBRETRO_VFS)
+endif()
+
+if(USE_LIBNX)
+	# The guards spread through Common and Core have always been spelled
+	# HAVE_LIBNX; nothing in-tree defined it, so they only ever fired for
+	# out-of-tree Switch builds that passed it themselves. There is no GLU
+	# on the Switch either.
+	add_compile_definitions(HAVE_LIBNX GLEW_NO_GLU)
+	# The same two stand-ins as the libretro core's libnx build (libretro/Makefile):
+	# ext/aemu_postoffice only includes <netinet/in.h> under __unix, and its enet's
+	# IPv6 constants don't compile against the Switch's struct in6_addr.
+	add_compile_definitions(__unix ENET_IPV4_ONLY)
+	# The generated glsym headers GLSwitch.h includes, ahead of libretro-common's own.
+	include_directories(BEFORE libretro)
+	set(MOBILE_DEVICE ON)
+	# SDL creates the GL context through libnx's EGL itself.
+	set(USING_EGL OFF)
+	set(USE_DISCORD OFF)
+	set(USE_MINIUPNPC OFF)
+	# No dynamic loading on the Switch, but its CMake platform file still says -ldl.
+	set(CMAKE_DL_LIBS "")
+	# switch-mesa. The GL entry points come from eglGetProcAddress, so no libGL.
+	set(OPENGL_LIBRARIES EGL glapi drm_nouveau)
 endif()
 
 if(ANDROID)
@@ -316,7 +350,7 @@ elseif(NOT OPENGL_LIBRARIES AND USING_GLES2)
 	set(OPENGL_LIBRARIES GLESv2 EGL)
 endif()
 
-# The iOS app is Vulkan (MoltenVK) only. Must match PPSSPP_API_ANY_GL in ppsspp_config.h.
+# The iOS app is Metal only. Must match PPSSPP_API_ANY_GL in ppsspp_config.h.
 if(IOS AND NOT LIBRETRO)
 	set(NO_OPENGL ON)
 endif()
@@ -349,6 +383,10 @@ if(NOT LIBRETRO AND NOT IOS AND NOT HEADLESS_CROSS AND NOT ANDROID)
 		endif()
 	endif()
 	set(SDL_LIB_TARGET SDL3::SDL3)
+endif()
+
+# The Switch has no SDL3_ttf, and the UI falls back to the font atlas without it.
+if(SDL_LIB_TARGET AND NOT USE_LIBNX)
 	find_package(SDL3_ttf QUIET)
 	if(NOT SDL3_ttf_FOUND)
 		if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (EXISTS "/usr/bin/apt" OR EXISTS "/usr/bin/apt-get" OR EXISTS "/etc/debian_version"))
@@ -400,6 +438,9 @@ if(USING_EGL)
 endif()
 if(USING_FBDEV)
 	add_compile_definitions(USING_FBDEV EGL_NO_X11)
+endif()
+if(PPSSPP_NO_X11)
+	add_compile_definitions(PPSSPP_NO_X11)
 endif()
 if(USING_GLES2)
 	add_compile_definitions(USING_GLES2)
@@ -603,94 +644,35 @@ include_directories(ext/OpenXR-SDK/include)
 include_directories(ext)
 
 include_directories(Common)
-if(USING_GLES2 OR (USING_EGL AND NOT USING_FBDEV))
+# libnx has no X11 to find, and GLES there comes from the Switch's own EGL.
+if((USING_GLES2 OR (USING_EGL AND NOT USING_FBDEV)) AND NOT USE_LIBNX)
 	find_package(X11)
 endif()
 
-if(USE_FFMPEG)
-	if(NOT BUILD_BUNDLED_FFMPEG)
-		if(NOT FFMPEG_DIR)
-			if(NOT USE_SYSTEM_FFMPEG)
-				if(ANDROID)
-					if(ARMV7)
-						set(PLATFORM_ARCH "android/armv7")
-					elseif(ARM64)
-						set(PLATFORM_ARCH "android/arm64")
-					elseif(X86_64)
-						set(PLATFORM_ARCH "android/x86_64")
-					elseif(X86)
-						set(PLATFORM_ARCH "android/x86")
-					endif()
-				elseif(IOS)
-					if(IOS_PLATFORM STREQUAL "TVOS")
-						set(PLATFORM_ARCH "tvos/arm64")
-					else()
-						set(PLATFORM_ARCH "ios/universal")
-					endif()
-				elseif(MACOSX)
-					set(PLATFORM_ARCH "macosx/universal")
-				elseif(LINUX)
-					if(ARMV7)
-						set(PLATFORM_ARCH "linux/armv7")
-					elseif(ARM64)
-						set(PLATFORM_ARCH "linux/aarch64")
-					elseif(ARM)
-						set(PLATFORM_ARCH "linux/arm")
-					elseif(MIPS)
-						set(PLATFORM_ARCH "linux/mips32")
-					elseif(RISCV64)
-						set(PLATFORM_ARCH "linux/riscv64")
-					elseif(LOONGARCH64)
-						set(PLATFORM_ARCH "linux/loongarch64")
-					elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
-						set(PLATFORM_ARCH "linux/x86_64")
-					elseif(X86)
-						set(PLATFORM_ARCH "linux/x86")
-					endif()
-				elseif(WIN32)
-					if(X86_64)
-						set(PLATFORM_ARCH "Windows/x86_64")
-					elseif(X86)
-						set(PLATFORM_ARCH "Windows/x86")
-					endif()
-				endif()
-				if(WEBOS AND ARMV7)
-					set(PLATFORM_ARCH "linux/webos")
-				endif()
-				if(PLATFORM_ARCH)
-					set(FFMPEG_DIR "ffmpeg/${PLATFORM_ARCH}")
-				else()
-					message("Couldn't find an internal FFmpeg build, using system FFmpeg instead")
-				endif()
-			endif()
-		endif()
-	
-		find_package(FFmpeg REQUIRED avcodec avformat avutil swresample swscale)
-		# Check if we need to use avcodec_(alloc|free)_frame instead of av_frame_(alloc|free)
-		# Check if we need to use const AVCodec
-		set(CMAKE_REQUIRED_INCLUDES ${FFmpeg_INCLUDE_avcodec};${FFmpeg_INCLUDE_avformat})
-		set(CMAKE_REQUIRED_LIBRARIES FFmpeg::avcodec;FFmpeg::avformat)
-		set(CMAKE_REQUIRED_FLAGS "-pedantic -Wall -Werror -Wno-unused-variable")
-		check_cxx_source_compiles("extern \"C\" {
-			#include <libavcodec/avcodec.h>
-			#include <libavformat/avformat.h>
-			}
-			static AVCodecContext *s_codec_context = NULL;
-			int main() {
-				const AVCodec *codec = avcodec_find_encoder(s_codec_context->codec_id);
-				return 0;
-			}
-			" HAVE_LIBAVCODEC_CONST_AVCODEC FAIL_REGEX "invalid conversion")
-	
-		# Check if we need to use avcodec_alloc_context3 instead of stream->codec
-		# Check if we need to use av_frame_get_buffer instead of avcodec_default_get_buffer
-	endif()
-	if(BUILD_BUNDLED_FFMPEG)
-		set(CMAKE_REQUIRED_FLAGS "-pedantic -Wall -Werror -Wno-unused-variable")
-	endif()
-endif(USE_FFMPEG)
+if(USE_FFMPEG AND NOT BUILD_BUNDLED_FFMPEG)
+	find_package(FFmpeg REQUIRED avcodec avformat avutil swscale)
+	# Check if we need to use avcodec_(alloc|free)_frame instead of av_frame_(alloc|free)
+	# Check if we need to use const AVCodec
+	set(CMAKE_REQUIRED_INCLUDES ${FFmpeg_INCLUDE_avcodec};${FFmpeg_INCLUDE_avformat})
+	set(CMAKE_REQUIRED_LIBRARIES FFmpeg::avcodec;FFmpeg::avformat)
+	set(CMAKE_REQUIRED_FLAGS "-pedantic -Wall -Werror -Wno-unused-variable")
+	check_cxx_source_compiles("extern \"C\" {
+		#include <libavcodec/avcodec.h>
+		#include <libavformat/avformat.h>
+		}
+		static AVCodecContext *s_codec_context = NULL;
+		int main() {
+			const AVCodec *codec = avcodec_find_encoder(s_codec_context->codec_id);
+			return 0;
+		}
+		" HAVE_LIBAVCODEC_CONST_AVCODEC FAIL_REGEX "invalid conversion")
 
-find_package(ZLIB)
+	# Check if we need to use avcodec_alloc_context3 instead of stream->codec
+	# Check if we need to use av_frame_get_buffer instead of avcodec_default_get_buffer
+endif()
+
+# 1.2.9 for uncompress2 (Core/Util/PSARUnpack.cpp). Older system zlibs (Ubuntu 16.04's) get the bundled one.
+find_package(ZLIB 1.2.9)
 if(ZLIB_FOUND AND NOT ANDROID)
 	include_directories(${ZLIB_INCLUDE_DIR})
 	add_compile_definitions(SHARED_ZLIB)
@@ -951,6 +933,8 @@ if(ANDROID)
 		android/jni/AndroidEGLGraphicsContext.h
 		android/jni/OboeContext.cpp
 		android/jni/OboeContext.h
+		android/jni/PerformanceHint.cpp
+		android/jni/PerformanceHint.h
 	)
 	# No target
 elseif(IOS AND NOT LIBRETRO)
@@ -960,6 +944,8 @@ elseif(IOS AND NOT LIBRETRO)
 		ios/AppDelegate.h
 		ios/SceneDelegate.mm
 		ios/SceneDelegate.h
+		ios/ExternalDisplaySceneDelegate.mm
+		ios/ExternalDisplaySceneDelegate.h
 		ios/Controls.h
 		ios/Controls.mm
 		ios/ViewController.h
@@ -1003,6 +989,7 @@ elseif(IOS AND NOT LIBRETRO)
 	# TODO: Enable arc globally?
 	set_source_files_properties(ios/AppDelegate.mm
 		ios/SceneDelegate.mm
+		ios/ExternalDisplaySceneDelegate.mm
 		ios/ViewController.mm
 		ios/iOSCoreAudio.mm
 		ios/IAPManager.mm
@@ -1174,6 +1161,9 @@ if(ANDROID AND NOT LIBRETRO)
 		# what openxr_loader was previously only being linked into.
 		target_link_libraries(ppsspp_jni openxr_loader)
 	endif()
+	# Calls between our own functions bind directly, rather than through the PLT (which cost a few
+	# percent of the emulator thread on a Galaxy S8). Nothing outside needs to interpose them.
+	target_link_options(ppsspp_jni PRIVATE "-Wl,-Bsymbolic-functions")
 	if(ARM64)
 		# Support 16kb page size on Android
 		target_link_options(ppsspp_jni PRIVATE "-Wl,-z,max-page-size=16384")
@@ -1303,6 +1293,10 @@ set(NativeAssets
 	assets/Roboto_Condensed-Light.ttf
 	assets/Roboto_Condensed-Bold.ttf
 	assets/Roboto_Condensed-Italic.ttf
+	assets/Roboto_SemiCondensed-Regular.ttf
+	assets/Roboto_SemiCondensed-Light.ttf
+	assets/Roboto_SemiCondensed-Bold.ttf
+	assets/Roboto_SemiCondensed-Italic.ttf
 	assets/Inconsolata-Regular.ttf
 	assets/compat.ini
 	assets/adhoc-servers.json
@@ -1422,7 +1416,9 @@ if(UNITTEST)
 		unittest/TestVertexJit.h
 		unittest/TestVFS.cpp
 		unittest/TestZipSlip.cpp
+		unittest/TestPS1Eboot.cpp
 		unittest/TestLzrc.cpp
+		unittest/TestKirk.cpp
 		unittest/TestCwCheat.cpp
 		unittest/TestMpegCsc.cpp
 		unittest/TestSplineTessellation.cpp
@@ -1576,6 +1572,20 @@ if(TargetBin)
 	else()
 		target_link_libraries(${TargetBin} ${CMAKE_THREAD_LIBS_INIT} ${targetExtraLibs} Core)
 	endif()
+	if(USE_LIBNX)
+		# The homebrew package. It reads its assets from /switch/ppsspp/assets on the SD card.
+		execute_process(COMMAND git describe --always
+			WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+			OUTPUT_VARIABLE NRO_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+		# The NACP has 16 bytes for it, so v1.20.4-5532-gaf92105e81 becomes 1.20.4-5532.
+		string(REGEX REPLACE "^v" "" NRO_VERSION "${NRO_VERSION}")
+		string(REGEX REPLACE "-g[0-9a-f]+$" "" NRO_VERSION "${NRO_VERSION}")
+		if(NOT NRO_VERSION)
+			set(NRO_VERSION "unknown")
+		endif()
+		nx_generate_nacp(${TargetBin}.nacp NAME "PPSSPP" AUTHOR "PPSSPP Team" VERSION "${NRO_VERSION}")
+		nx_create_nro(${TargetBin} NACP ${TargetBin}.nacp ICON ${CMAKE_SOURCE_DIR}/icons/icon-256.jpg)
+	endif()
 endif()
 
 if(TargetBin)
@@ -1608,11 +1618,6 @@ if(IOS AND NOT LIBRETRO)
 	if(IOS_DEBUG)
 		file(INSTALL pspautotests DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/assets)
 	endif()
-	if(TVOS)
-		set(MOLTENVK_SLICE tvos-arm64)
-	else()
-		set(MOLTENVK_SLICE ios-arm64)
-	endif()
 	set(RSRC_XIB_FILES "Launch Screen.storyboard" ${CMAKE_CURRENT_SOURCE_DIR}/ios/assets.xcassets)
 
 	set_source_files_properties(${RSRC_XIB_FILES}
@@ -1625,11 +1630,6 @@ if(IOS AND NOT LIBRETRO)
 	#else()
 	set(APP_DIR_NAME "$<TARGET_FILE_DIR:PPSSPP>")
 	#endif()
-
-	# Can't figure out properly using .xcframework from CMake, so just linking directly to the .a file.
-	target_link_libraries(${TargetBin}
-		"${CMAKE_CURRENT_SOURCE_DIR}/ios/MoltenVK/MoltenVK.xcframework/${MOLTENVK_SLICE}/libMoltenVK.a"
-	)
 
 	set(MACOSX_DEPLOYMENT_TARGET ${DEPLOYMENT_TARGET})
 	set(PRODUCT_NAME "PPSSPP")
@@ -1670,9 +1670,6 @@ if(IOS AND NOT LIBRETRO)
 	)
 
 	target_compile_options(${TargetBin} PRIVATE
-		$<$<CONFIG:Release>:-g -gline-tables-only>
-	)
-	target_compile_options(${TargetBin} PRIVATE
 		$<$<CONFIG:RelWithDebInfo>:-g>
 	)
 	set_target_properties(${TargetBin} PROPERTIES
@@ -1693,6 +1690,10 @@ if(IOS AND NOT LIBRETRO)
 		XCODE_ATTRIBUTE_ENABLE_BITCODE NO
 
 		XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT "dwarf-with-dsym"
+		# CMake points CONFIGURATION_BUILD_DIR (the default dSYM folder) into the CMake build dir,
+		# where Archive doesn't look, so the dSYM never made it into the .xcarchive. Archive overrides
+		# SYMROOT with its own BuildProductsPath, which it collects dSYMs from.
+		XCODE_ATTRIBUTE_DWARF_DSYM_FOLDER_PATH "$(SYMROOT)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)"
 		XCODE_ATTRIBUTE_DEPLOYMENT_POSTPROCESSING[variant=Release] "YES"
 		XCODE_ATTRIBUTE_STRIP_INSTALLED_PRODUCT[variant=Release] "YES"
 
@@ -1715,7 +1716,7 @@ if(IOS AND NOT LIBRETRO)
 	if(IOS_APP_STORE)
 		# https://stackoverflow.com/questions/40664125/cmake-and-code-signing-in-xcode-8-for-ios-projects
 		set_target_properties(${TargetBin} PROPERTIES
-			XCODE_ATTRIBUTE_DEVELOPMENT_TEAM ${DEVELOPMENT_TEAM_ID}
+			XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${DEVELOPMENT_TEAM_ID}"
 			XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "Apple Development"
 			XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
 		)
@@ -1734,7 +1735,6 @@ if(IOS AND NOT LIBRETRO)
 		# PPSSPPHeadless as an app of its own (org.ppsspp.headless), for running frame dumps on a
 		# device. Signed for development, so devicectl can copy files in and out of its container.
 		target_link_libraries(PPSSPPHeadless
-			"${CMAKE_CURRENT_SOURCE_DIR}/ios/MoltenVK/MoltenVK.xcframework/${MOLTENVK_SLICE}/libMoltenVK.a"
 			"-framework Foundation -framework UIKit -framework CoreGraphics -framework CoreText -framework QuartzCore -framework Metal -framework IOSurface -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework UniformTypeIdentifiers"
 		)
 		if(NOT ICONV_LIBRARY)

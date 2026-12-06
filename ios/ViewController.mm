@@ -1,6 +1,8 @@
 #import "ios/ViewController.h"
 #import "ios/Controls.h"
 #import "ios/IAPManager.h"
+#import "ios/ExternalDisplaySceneDelegate.h"
+#import "ios/iOSCoreAudio.h"
 #if !PPSSPP_PLATFORM(TVOS)
 #import "ios/CameraHelper.h"
 #import <Photos/Photos.h>
@@ -12,7 +14,6 @@
 #include <optional>
 #include <thread>
 #include "Common/GPU/GraphicsContext.h"
-#include "Common/GPU/Vulkan/VulkanGraphicsContext.h"
 #include "Common/GPU/Metal/MetalGraphicsContext.h"
 #include "Common/System/Request.h"
 #include "Common/System/System.h"
@@ -107,7 +108,20 @@ static void ApplyPendingResolution() {
 	}
 }
 
-static void VulkanRenderLoop(GraphicsContext *graphicsContext, CAMetalLayer *metalLayer) {
+// iOSCoreAudioInit doesn't create the audio unit while sound is off, and nothing tells us when it's turned
+// back on (the setting, the hotkey, or a game's own config can do it). Render thread.
+static void StartAudioIfSoundTurnedOn() {
+	static bool wasEnabled = true;
+	const bool enabled = g_Config.bEnableSound;
+	if (enabled && !wasEnabled) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			iOSCoreAudioInit();
+		});
+	}
+	wasEnabled = enabled;
+}
+
+static void RenderLoop(GraphicsContext *graphicsContext, CAMetalLayer *metalLayer) {
 	// Only a provisional name, RunGraphicsLoop renames the thread once it knows its role.
 	SetCurrentThreadName("RenderLoop");
 	_assert_(graphicsContext);
@@ -122,6 +136,7 @@ static void VulkanRenderLoop(GraphicsContext *graphicsContext, CAMetalLayer *met
 
 	const auto frame = [](GraphicsContext *graphicsContext) {
 		ApplyPendingResolution();
+		StartAudioIfSoundTurnedOn();
 		NativeFrame(graphicsContext);
 		return !exitRenderLoop;
 	};
@@ -149,6 +164,8 @@ static void VulkanRenderLoop(GraphicsContext *graphicsContext, CAMetalLayer *met
 #if !PPSSPP_PLATFORM(TVOS)
 @property (strong, nonatomic) NSOperationQueue *accelerometerQueue;
 @property (strong, nonatomic) CMMotionManager *motionManager;
+// The UISceneAccessoryRegistration for an external display, on iOS 27 and later.
+@property (strong, nonatomic) id externalDisplayRegistration;
 #endif
 
 @end
@@ -222,15 +239,29 @@ static int GetPickerRequestId(id picker) {
 
 - (void)shutdown {
 	self.gameController = nil;
+#if !PPSSPP_PLATFORM(TVOS)
+	// After a restart, the game's later stop commands go to the new view controller.
+	[cameraHelper stopVideo];
+	[locationHelper stopLocationUpdates];
+#endif
+#if !PPSSPP_PLATFORM(TVOS) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000
+	if (@available(iOS 27.0, *)) {
+		if (self.externalDisplayRegistration) {
+			// After a restart, the new view controller registers again if the backend can use it.
+			[self unregisterSceneAccessory:self.externalDisplayRegistration];
+			self.externalDisplayRegistration = nil;
+		}
+	}
+#endif
 	[[NSNotificationCenter defaultCenter] removeObserver:self];
 
 	_dbg_assert_(sharedViewController != nil);
 	sharedViewController = nil;
 
-	g_Config.Save("shutdown vk");
+	g_Config.Save("shutdown");
 
 	// Normally already done by willResignActive, but not when the app is terminated.
-	[self requestExitVulkanRenderLoop];
+	[self requestExitRenderLoop];
 
 	if (graphicsContext) {
 		graphicsContext->ShutdownAPI();
@@ -240,24 +271,24 @@ static int GetPickerRequestId(id picker) {
 }
 
 - (void)dealloc {
-	INFO_LOG(Log::System, "dealloc VK");
+	INFO_LOG(Log::System, "dealloc");
 }
 
-- (bool)runVulkanRenderLoop {
-	INFO_LOG(Log::G3D, "runVulkanRenderLoop");
+- (bool)runRenderLoop {
+	INFO_LOG(Log::G3D, "runRenderLoop");
 
 	if (!graphicsContext) {
-		ERROR_LOG(Log::G3D, "runVulkanRenderLoop: Tried to enter without a created graphics context.");
+		ERROR_LOG(Log::G3D, "runRenderLoop: Tried to enter without a created graphics context.");
 		return false;
 	}
 
 	if (g_renderLoopThread.joinable()) {
 		if (renderLoopRunning) {
-			ERROR_LOG(Log::G3D, "runVulkanRenderLoop: Already running");
+			ERROR_LOG(Log::G3D, "runRenderLoop: Already running");
 			return false;
 		}
 		// The previous thread gave up by itself (failed surface init). Reap it so we can try again.
-		WARN_LOG(Log::G3D, "runVulkanRenderLoop: Joining a render thread that had already exited");
+		WARN_LOG(Log::G3D, "runRenderLoop: Joining a render thread that had already exited");
 		g_renderLoopThread.join();
 		g_renderLoopThread = std::thread();
 	}
@@ -267,12 +298,12 @@ static int GetPickerRequestId(id picker) {
 	CAMetalLayer *metalLayer = (CAMetalLayer *)self.view.layer;
 	// Set before the thread exists, so an exit request can't slip in ahead of it.
 	renderLoopRunning = true;
-	g_renderLoopThread = std::thread(VulkanRenderLoop, graphicsContext, metalLayer);
+	g_renderLoopThread = std::thread(RenderLoop, graphicsContext, metalLayer);
 	return true;
 }
 
-- (void)requestExitVulkanRenderLoop {
-	INFO_LOG(Log::G3D, "requestExitVulkanRenderLoop");
+- (void)requestExitRenderLoop {
+	INFO_LOG(Log::G3D, "requestExitRenderLoop");
 
 	// Don't go by renderLoopRunning - the thread might have bailed by itself, and still needs joining.
 	if (!g_renderLoopThread.joinable()) {
@@ -312,21 +343,45 @@ static int GetPickerRequestId(id picker) {
 	} else {
 		INFO_LOG(Log::G3D, "No accelerometer available, not starting updates.");
 	}
+
+	if (self.motionManager.gyroAvailable) {
+		self.motionManager.gyroUpdateInterval = 1.0 / 60.0;
+		INFO_LOG(Log::G3D, "Starting gyro updates.");
+
+		// Same serial queue as the accelerometer, so the two don't race in the tilt fusion.
+		[self.motionManager startGyroUpdatesToQueue:self.accelerometerQueue
+							withHandler:^(CMGyroData *gyroData, NSError *error) {
+			if (error) {
+				NSLog(@"Gyro error: %@", error);
+				return;
+			}
+			ProcessGyroData(gyroData);
+		}];
+	}
 #endif
 
 	// Spin up the render thread, which in turn starts the emu thread.
 	[self updateResolutionWithView:self.view];
-	[self runVulkanRenderLoop];
+	[self runRenderLoop];
 }
 
 - (void)willResignActive {
-	[self requestExitVulkanRenderLoop];
+	[self requestExitRenderLoop];
+
+	ReleaseControllerInputs();
+#if !PPSSPP_PLATFORM(TVOS)
+	g_touchTracker.CancelAll();
+#endif
 
 #if !PPSSPP_PLATFORM(TVOS)
 	// Stop accelerometer updates
 	if (self.motionManager.accelerometerActive) {
 		INFO_LOG(Log::G3D, "Stopping accelerometer updates");
 		[self.motionManager stopAccelerometerUpdates];
+	}
+	if (self.motionManager.gyroActive) {
+		INFO_LOG(Log::G3D, "Stopping gyro updates");
+		[self.motionManager stopGyroUpdates];
 	}
 #endif
 }
@@ -462,6 +517,12 @@ static int GetPickerRequestId(id picker) {
 
 - (void)pickPhoto:(NSString *)saveFilename requestId:(int)requestId {
 	NSLog(@"Picking photo to save to %@ (id: %d)", saveFilename, requestId);
+	if (self.presentedViewController) {
+		// Something else is up, like the share sheet, and presenting would do nothing.
+		NSLog(@"Can't show the photo picker, %@ is already presented", self.presentedViewController);
+		g_requestManager.PostSystemFailure(requestId);
+		return;
+	}
 	NSString *targetFilename = [saveFilename copy];
 
 	PHPickerConfiguration *config = [[PHPickerConfiguration alloc] initWithPhotoLibrary:PHPhotoLibrary.sharedPhotoLibrary];
@@ -596,11 +657,7 @@ static int GetPickerRequestId(id picker) {
 	keyboardInputView_ = [[KeyboardInputView alloc] initWithFrame:CGRectZero];
 	[self.view addSubview:keyboardInputView_];
 
-	if (g_Config.iGPUBackend == (int)GPUBackend::METAL) {
-		graphicsContext = new MetalGraphicsContext();
-	} else {
-		graphicsContext = new VulkanGraphicsContext();
-	}
+	graphicsContext = new MetalGraphicsContext();
 	std::string errorMessage;
 	if (!graphicsContext->InitAPI(nullptr, &g_Config.sVulkanDevice, &errorMessage)) {
 		delete graphicsContext;
@@ -610,6 +667,16 @@ static int GetPickerRequestId(id picker) {
 	}
 
 	[self updateResolutionWithView:self.view];
+
+#if !PPSSPP_PLATFORM(TVOS) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000
+	// From iOS 27, an external display scene only goes to apps that register for one like this. Earlier
+	// versions go by the Info.plist role instead. Without the scene, iOS mirrors the phone.
+	if (@available(iOS 27.0, *)) {
+		UISceneConfiguration *sceneConfiguration = [UISceneConfiguration new];
+		sceneConfiguration.delegateClass = [ExternalDisplaySceneDelegate class];
+		self.externalDisplayRegistration = [self registerSceneAccessory:[UISceneAccessory externalNonInteractiveSceneAccessoryWithConfiguration:sceneConfiguration]];
+	}
+#endif
 
 	[self setupFirstController];
 
@@ -635,10 +702,14 @@ extern float g_safeInsetLeft;
 extern float g_safeInsetRight;
 extern float g_safeInsetTop;
 extern float g_safeInsetBottom;
+extern float g_sideInsetsBottom;
 
 - (void)viewSafeAreaInsetsDidChange {
 	[super viewSafeAreaInsetsDidChange];
+	[self updateSafeInsets];
+}
 
+- (void)updateSafeInsets {
 	// Converts points to pixels, the same way updateResolutionWithView does.
 	CGFloat scale = [self displayScaleForView:self.view];
 
@@ -662,6 +733,54 @@ extern float g_safeInsetBottom;
 		g_safeInsetTop = self.view.safeAreaInsets.top * scale;
 		g_safeInsetBottom = self.view.safeAreaInsets.bottom * scale;
 	}
+
+#if !PPSSPP_PLATFORM(TVOS)
+	// Screens bigger than an iPhone's (an iPad, the iPhone Duo's inner screen) report no side insets in
+	// landscape despite big rounded corners, so keep the content out of them. A fixed physical size, so
+	// UI scaling doesn't change it.
+	CGSize size = self.view.bounds.size;
+	if (size.width > size.height && size.height > 600.0) {
+		const float cornerInset = 38.0f * scale;
+		g_safeInsetLeft = std::max(g_safeInsetLeft, cornerInset);
+		g_safeInsetRight = std::max(g_safeInsetRight, cornerInset);
+	}
+#endif
+
+	const CGFloat sideInsetsBottom = [self sideInsetsBottom];
+	g_sideInsetsBottom = sideInsetsBottom < 0.0 ? -1.0f : sideInsetsBottom * scale;
+}
+
+// How far down the screen the side insets are needed, in points, or -1 if all the way. Side insets
+// come from occlusions like the camera, and on the iPhone Duo's cover screen that's a box in the top
+// right corner, which the touch controls don't need to avoid.
+- (CGFloat)sideInsetsBottom {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+	if (@available(iOS 27.1, *)) {
+		UIEdgeInsets safe = self.view.safeAreaInsets;
+		if (safe.left <= 0.0 && safe.right <= 0.0) {
+			return -1.0;
+		}
+		const CGFloat width = self.view.bounds.size.width;
+		bool leftExplained = safe.left <= 0.0;
+		bool rightExplained = safe.right <= 0.0;
+		CGFloat bottom = 0.0;
+		for (UIViewReservedRegion *region in [self.view reservedRegionsOfKind:UIViewReservedRegionKind.occlusionRegionKind]) {
+			const CGRect frame = region.frame;
+			const bool onLeft = safe.left > 0.0 && CGRectGetMinX(frame) < safe.left;
+			const bool onRight = safe.right > 0.0 && CGRectGetMaxX(frame) > width - safe.right;
+			if (onLeft || onRight) {
+				leftExplained |= onLeft;
+				rightExplained |= onRight;
+				bottom = std::max(bottom, CGRectGetMaxY(frame));
+			}
+		}
+		// An inset with no occlusion behind it (like the home indicator's) could be anywhere.
+		if (leftExplained && rightExplained) {
+			return bottom;
+		}
+	}
+#endif
+	return -1.0;
 }
 
 - (void)shareText:(NSString *)text {
@@ -721,6 +840,8 @@ static NSSet<UIPress *> *NonKeyboardPresses(NSSet<UIPress *> *presses) {
 }
 
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+	// Hardware keyboard text arrives only here, also while keyboardInputView_ has focus (the presses come up
+	// the responder chain from it). UIKit doesn't call its insertText: or deleteBackward for them.
 	KeyboardPressesBegan(presses, event);
 	NSSet<UIPress *> *others = NonKeyboardPresses(presses);
 	if (others.count) {
@@ -799,6 +920,9 @@ static NSSet<UIPress *> *NonKeyboardPresses(NSSet<UIPress *> *presses) {
 // backbuffer matching the view while it animates.
 - (void)viewDidLayoutSubviews {
 	[super viewDidLayoutSubviews];
+	// A rotation doesn't always change the system's insets, but it can change ours. And the reserved
+	// regions can show up after the size and insets have settled.
+	[self updateSafeInsets];
 	CGSize size = self.view.bounds.size;
 	if (size.width <= 0.0 || size.height <= 0.0 || CGSizeEqualToSize(size, lastLayoutSize_)) {
 		return;

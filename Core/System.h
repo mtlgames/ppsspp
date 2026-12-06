@@ -59,8 +59,17 @@ enum class BootState {
 };
 
 BootState PSP_GetBootState();
+// Goes up each time a boot completes, so a reset shows even to a poller that never saw the game stop.
+int PSP_GetBootCount();
 inline bool PSP_IsInited() {
 	return PSP_GetBootState() == BootState::Complete;
+}
+// While this is true, the loader thread is writing memory, kernel objects and the symbol map
+// without g_frameMutex, so readers on other threads have to leave them alone even when holding it.
+// A boot only starts inside NativeFrame()'s g_frameMutex span, so it can't begin under a reader
+// that holds the lock and saw this false.
+inline bool PSP_IsBooting() {
+	return PSP_GetBootState() == BootState::Booting;
 }
 
 // Call this once, then call PSP_InitUpdate repeatedly to monitor progress.
@@ -78,6 +87,23 @@ BootState PSP_Init(const CoreParameter &coreParam, std::string *error_string);
 BootState PollBootState();
 
 void PSP_Shutdown(bool success);
+
+// A boot the emulated system asks for itself: the XMB starting a game, or a game it started going
+// back to it. The core stops, and the frontend boots this like anything else, so the game gets its
+// PARAM.SFO, compat flags, game config and so on.
+struct BootRequest {
+	Path fileToStart;
+	Path mountIso;
+	std::optional<VSHLaunch> launchedFromVSH;
+	std::vector<u8> vshmainArgs;
+
+	void ApplyTo(CoreParameter *coreParam) const;
+};
+// Called on the CPU thread. Stops the core.
+void PSP_RequestBoot(const BootRequest &request);
+bool PSP_HasBootRequest();
+// For the frontend, once the core has stopped. Takes the pending request, if there is one.
+bool PSP_TakeBootRequest(BootRequest *request);
 
 FileLoader *PSP_LoadedFile();
 

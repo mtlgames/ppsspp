@@ -101,7 +101,8 @@ public:
 
 	VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	VkVertexInputAttributeDescription attrs[8]{};
-	VkVertexInputBindingDescription ibd{};
+	// The second is only used by pipelines with two vertex streams.
+	VkVertexInputBindingDescription ibd[2]{};
 	VkPipelineVertexInputStateCreateInfo vis{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
 	VkPipelineViewportStateCreateInfo views{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 
@@ -263,7 +264,8 @@ public:
 	//
 	// It can be useful to use GetCurrentStepId() to figure out when you need to send all this state again, if you're
 	// not keeping track of your calls to this function on your own.
-	void BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRRenderPassLoadAction color, VKRRenderPassLoadAction depth, VKRRenderPassLoadAction stencil, uint32_t clearColor, float clearDepth, uint8_t clearStencil, const char *tag);
+	// With no framebuffer, renders to swapchain, or the main one if that's null too.
+	void BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRRenderPassLoadAction color, VKRRenderPassLoadAction depth, VKRRenderPassLoadAction stencil, uint32_t clearColor, float clearDepth, uint8_t clearStencil, const char *tag, VKRSwapchain *swapchain = nullptr);
 
 	// Returns an ImageView corresponding to a framebuffer. Is called BindFramebufferAsTexture to maintain a similar interface
 	// as the other backends, even though there's no actual binding happening here.
@@ -287,8 +289,6 @@ public:
 
 	VKRPipelineLayout *CreatePipelineLayout(BindingType *bindingTypes, size_t bindingCount, const char *tag);
 	void DestroyPipelineLayout(VKRPipelineLayout *pipelineLayout);
-
-	void ReportBadStateForDraw();
 
 	// True while there are queued or compiling pipelines.
 	bool PipelinesPending();
@@ -465,7 +465,8 @@ public:
 		return retval;
 	}
 
-	void Draw(int descSetIndex, int numUboOffsets, const uint32_t *uboOffsets, VkBuffer vbuffer, int voffset, int count, int offset = 0) {
+	// vbuffer1 is for the pipeline's second vertex stream, if it has one.
+	void Draw(int descSetIndex, int numUboOffsets, const uint32_t *uboOffsets, VkBuffer vbuffer, int voffset, int count, int offset = 0, VkBuffer vbuffer1 = VK_NULL_HANDLE, uint32_t voffset1 = 0) {
 		_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == VKRStepType::RENDER && curStepHasViewport_ && curStepHasScissor_);
 		VkRenderData &data = curRenderStep_->commands.push_uninitialized();
 		data.cmd = VKRRenderCommand::DRAW;
@@ -474,6 +475,8 @@ public:
 		data.draw.descSetIndex = descSetIndex;
 		data.draw.vbuffer = vbuffer;
 		data.draw.voffset = voffset;
+		data.draw.vbuffer1 = vbuffer1;
+		data.draw.voffset1 = voffset1;
 		data.draw.numUboOffsets = numUboOffsets;
 		_dbg_assert_(numUboOffsets <= ARRAY_SIZE(data.draw.uboOffsets));
 		for (int i = 0; i < numUboOffsets; i++)
@@ -481,7 +484,7 @@ public:
 		curRenderStep_->render.numDraws++;
 	}
 
-	void DrawIndexed(int descSetIndex, int numUboOffsets, const uint32_t *uboOffsets, VkBuffer vbuffer, int voffset, VkBuffer ibuffer, int ioffset, int count, int numInstances) {
+	void DrawIndexed(int descSetIndex, int numUboOffsets, const uint32_t *uboOffsets, VkBuffer vbuffer, int voffset, VkBuffer ibuffer, int ioffset, int count, int numInstances, VkBuffer vbuffer1 = VK_NULL_HANDLE, uint32_t voffset1 = 0) {
 		_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == VKRStepType::RENDER && curStepHasViewport_ && curStepHasScissor_);
 		VkRenderData &data = curRenderStep_->commands.push_uninitialized();
 		data.cmd = VKRRenderCommand::DRAW_INDEXED;
@@ -490,6 +493,8 @@ public:
 		data.drawIndexed.descSetIndex = descSetIndex;
 		data.drawIndexed.vbuffer = vbuffer;
 		data.drawIndexed.voffset = voffset;
+		data.drawIndexed.vbuffer1 = vbuffer1;
+		data.drawIndexed.voffset1 = voffset1;
 		data.drawIndexed.ibuffer = ibuffer;
 		data.drawIndexed.ioffset = ioffset;
 		data.drawIndexed.numUboOffsets = numUboOffsets;
@@ -513,8 +518,19 @@ public:
 	bool CreateBackbuffers();
 	void DestroyBackbuffers();
 
+	// Swapchains other than the main one, for other windows or displays. Use between frames, on the emu thread.
+	// They use the main swapchain's format, and don't pace the frame. Resizing and destroying wait for the GPU.
+	VKRSwapchain *CreateExtraSwapchain(WindowSystem winsys, void *data1, void *data2, int width, int height, std::string *error);
+	void DestroyExtraSwapchain(VKRSwapchain *swapchain);
+	void ResizeExtraSwapchain(VKRSwapchain *swapchain, int width, int height);
+
 	bool HasBackbuffers() {
 		return queueRunner_.HasBackbuffers();
+	}
+
+	// Turns off WANTS_SAMPLE_SHADING for every pipeline (Bugs::ADRENO_SAMPLE_SHADING_BROKEN).
+	void SetSampleShadingBroken(bool broken) {
+		sampleShadingBroken_ = broken;
 	}
 
 	void SetInflightFrames(int f) {
@@ -554,6 +570,7 @@ public:
 
 private:
 	void EndCurRenderStep();
+	bool MergeDepthStencilClear(int clearMask, float clearZ, int clearStencil);
 
 	void RenderThreadFunc();
 	void CompileThreadFunc();
@@ -569,7 +586,10 @@ private:
 	void ResetDescriptorLists(int frame);
 	void FlushDescriptors(int frame);
 
-	void SanityCheckPassesOnAdd();
+	void SanityCheckPassesOnAdd(VKRFramebuffer *fb, VKRSwapchain *swapchain);
+	bool InitExtraSwapchain(VKRSwapchain *swapchain, std::string *error);
+	void DestroyExtraSwapchainResources(VKRSwapchain *swapchain);
+	void RecreateExtraSwapchain(VKRSwapchain *swapchain);
 	bool CreateSwapchainViewsAndDepth(VkCommandBuffer cmdInit, VulkanBarrierBatch *barriers, FrameDataShared &frameDataShared);
 	bool RecreatePresentationIfNeeded();
 
@@ -577,7 +597,6 @@ private:
 
 	FrameData frameData_[VulkanContext::MAX_INFLIGHT_FRAMES];
 	int newInflightFrames_ = -1;
-	int inflightFramesAtStart_ = 0;
 
 	int outOfDateFrames_ = 0;
 
@@ -592,6 +611,7 @@ private:
 	int curHeight_ = -1;
 
 	bool insideFrame_ = false;
+	bool sampleShadingBroken_ = false;
 	// probably doesn't need to be atomic.
 	std::atomic<bool> runCompileThread_{};
 
@@ -606,6 +626,7 @@ private:
 	BoundingRect curRenderArea_;
 
 	std::vector<VKRStep *> steps_;
+	std::vector<VKRSwapchain *> extraSwapchains_;
 
 	// Execution time state
 	VulkanContext *vulkan_;

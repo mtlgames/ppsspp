@@ -26,6 +26,7 @@
 #include "Common/Log.h"
 #include "Common/StringUtils.h"
 #include "Common/TimeUtil.h"
+#include "Common/Math/math_util.h"
 #include "Core/Config.h"
 #include "Core/MemMap.h"
 #include "Core/System.h"
@@ -45,10 +46,6 @@ using namespace MIPSCodeUtils;
 typedef std::vector<MIPSAnalyst::AnalyzedFunction> FunctionsVector;
 static FunctionsVector functions;
 std::recursive_mutex functions_lock;
-
-// One function can appear in multiple copies in memory, and they will all have 
-// the same hash and should all be replaced if possible.
-static std::unordered_multimap<u64, MIPSAnalyst::AnalyzedFunction *> hashToFunction;
 
 struct HashMapFunc {
 	char name[64];
@@ -97,6 +94,7 @@ struct HardHashTableEntry {
 static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x006b570008068310, 184, "strtok_r", },
 	{ 0x019ba2099fb88f3c, 48, "vector_normalize_t", },
+	{ 0x01aab24998b2c711, 14248, "syphonfilterls_collide", }, // Syphon Filter: Logan's Shadow (US)
 	{ 0x0266f96d740c7e03, 912, "memcpy", }, // Final Fantasy 4 (US)
 	{ 0x02bd2859045d2383, 240, "bcmp", },
 	{ 0x030507c9a1f0fc85, 92, "sceVfpuMatrix4RotX", },
@@ -135,6 +133,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x1616ee7052542059, 48, "vtfm_t", },
 	{ 0x16965ca11a4e7dac, 104, "vmmul_q_transp", },
 	{ 0x16afe830a5dd2de2, 40, "vdiv_q", },
+	{ 0x181b963854b3045f, 1736, "zuma_pad_analog", }, // Zuma
 	{ 0x184e834a63a79016, 32, "isnanf", },
 	{ 0x1874ee898c7b9f16, 512, "kokoroconnect_download_frame", }, // Kokoro Connect Yochi Random
 	{ 0x189212bda9c94df1, 736, "atanf", },
@@ -162,6 +161,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x24d82a8675800808, 220, "ceilf", },
 	{ 0x26cc90cb25af9d27, 476, "log10", },
 	{ 0x275c79791a2bab83, 116, "rezel_cross_download_frame", }, // Rezel Cross
+	{ 0x27606b96aff3d808, 2020, "splitsecond_sun_visibility", }, // Split/Second (EU)
 	{ 0x2774614d57d4baa2, 28, "vsub_q", },
 	{ 0x279c6bf9cf99cc85, 436, "strncpy", },
 	{ 0x2876ed93c5fd1211, 328, "dl_write_matrix_4", },
@@ -195,6 +195,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x35d3527ff8c22ff2, 56, "matrix_scale_q", },
 	{ 0x368f6cf979709a31, 744, "memmove", }, // Jui Dr. Touma Jotarou
 	{ 0x373ce518eee5a2d2, 20, "matrix300_store_q", },
+	{ 0x38260ad724f4d8f7, 804, "zuma_aim_cursor", }, // Zuma
 	{ 0x3840f5766fada4b1, 592, "dissidia_recordframe_avi", }, // Dissidia (US), Dissidia 012 (US)
 	{ 0x388043e96b0e11fd, 144, "sceGupMaterial", },
 	{ 0x38f19bc3be215acc, 388, "log10f", },
@@ -203,6 +204,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x3966eef670a93781, 188, "memcpy", }, // SSX On Tour (EU, KR) - copies decoded video frames into the framebuffer
 	{ 0x39a651942a0b3861, 204, "tan", },
 	{ 0x3a3bc2b20a55bf02, 68, "memchr", },
+	{ 0x3a7eca9300d93ef9, 108, "kankabanchoutbr_bloom_threshold", }, // Kenka Banchou Bros: Tokyo Battle Royale
 	{ 0x3ab08b5659de1746, 40, "sceVfpuScalarSin", },
 	{ 0x3c421a9265f37ebc, 700, "memmove", }, // Final Fantasy 4 (US)
 	{ 0x3cbc2d50a3db59e9, 100, "strncmp", },
@@ -243,6 +245,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x52d5141545a75eda, 60, "sceGuClutMode", },
 	{ 0x530cbe1ce9b45d58, 108, "sceGuLightAtt", },
 	{ 0x53c9aa23504a630f, 96, "vmmul_q_5", },
+	{ 0x534ee7407afd0428, 1868, "syphonfilterls_update_trail", }, // Syphon Filter: Logan's Shadow (US)
 	{ 0x54015ccbcbc75374, 24, "strlen", }, // Metal Gear Solid: Peace Walker demo
 	{ 0x5550d87a851c218c, 168, "dl_write_viewport", },
 	{ 0x55c1294280bfade0, 88, "sceGuBlendFunc", },
@@ -259,6 +262,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x5b9d7e9d4c905694, 196, "_calloc_r", },
 	{ 0x5bf7a77b028e9f66, 324, "sqrtf", },
 	{ 0x5c0b3edc0e48852c, 148, "memmove", }, // Dissidia 1 (US)
+	{ 0x5e071ffa361db822, 148, "lumines_vs_accept_wait", }, // Lumines (EU)
 	{ 0x5e898df42c4af6b8, 76, "wcsncmp", },
 	{ 0x5f473780835e3458, 52, "vclamp_q", },
 	{ 0x5fc58ed2c4d48b79, 40, "sceVfpuMatrix4Transform", },
@@ -336,6 +340,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x8ee81b03d2eef1e7, 28, "vmul_t", },
 	{ 0x8f09fb8693c3c49d, 992, "kirameki_school_life_download_frame", }, // Hentai Ouji To Warawanai Neko
 	{ 0x8f19c41e8b987e18, 100, "matrix_mogrify", },
+	{ 0x8f84fb657a6ba506, 1148, "syphonfilterls_fade", }, // Syphon Filter: Logan's Shadow (US)
 	{ 0x8ff11e9bed387401, 700, "memmove", }, // God Eater 2
 	{ 0x910140c1a07aa59e, 256, "sceVfpuMatrix4Rot", },
 	{ 0x91606bd72ae90481, 44, "wmemcpy", },
@@ -352,12 +357,15 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0x9a06b9d5c16c4c20, 76, "dl_write_clut_ptrload", },
 	{ 0x9b88b739267d189e, 88, "strrchr", },
 	{ 0x9ce53975bb88c0e7, 96, "strncpy", },
+	{ 0x9d457f07ffbc2f59, 204, "socomftb3_read_luminance", }, // SOCOM: Fireteam Bravo 3
 	{ 0x9d4f5f56b52f07f2, 808, "memmove", }, // Jeanne d'Arc (US)
 	{ 0x9e2941c4a5c5e847, 792, "memcpy", }, // LittleBigPlanet (US)
 	{ 0x9e6adef67e76ed5c, 188, "everybodystennis_copy_portrait", }, // Everybody's Tennis (EUR)
 	{ 0x9e6ce11f9d49f954, 292, "memcpy", }, // Jeanne d'Arc (US)
+	{ 0x9e6e007072b74503, 2028, "syphonfilterls_draw_trail", }, // Syphon Filter: Logan's Shadow (US)
 	{ 0x9f269daa6f0da803, 128, "sceGupScissor", },
 	{ 0x9f7919eeb43982b0, 208, "__fixdfsi", },
+	{ 0xa0ec0ed83a53b883, 7304, "syphonfilter_steer", }, // Syphon Filter: Dark Mirror (US)
 	{ 0xa1c9b0a2c71235bf, 1752, "marvelalliance1_copy" }, // Marvel Ultimate Alliance 1 (EU)
 	{ 0x9b76c7f2a41aa805, 1752, "marvelalliance1_copy" }, // Marvel Ultimate alliance 1 (US)
 	{ 0xa1ca0640f11182e7, 72, "strcspn", },
@@ -403,6 +411,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0xb3fef47fb27d57c9, 44, "vector_scale_t", },
 	{ 0xb43fd5078ae78029, 84, "send_commandi_stall", },
 	{ 0xb43ffbd4dc446dd2, 324, "atan2f", },
+	{ 0xb4686bcdfb76e454, 156, "activisionhits_frame_limit", }, // Activision Hits Remixed (issue #20287)
 	{ 0xb5fdb3083e6f4b3f, 36, "vhtfm_t", },
 	{ 0xb6a04277fb1e1a1a, 104, "vmmul_q_transp", },
 	{ 0xb726917d688ac95b, 268, "kagaku_no_ensemble_download_frame", }, // Toaru Majutsu to Kagaku no Ensemble
@@ -416,6 +425,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0xba76a8e853426baa, 544, "soranokiseki_fc_download_frame", }, // Sora no kiseki FC
 	{ 0xbb3c6592ed319ba4, 132, "sceGuFog", },
 	{ 0xbb7d7c93e4c08577, 124, "__truncdfsf2", },
+	{ 0xbd015888f2167ac9, 532, "koori_download_frame", }, // Koori no Bohyou (NPJH50186)
 	{ 0xbdf54d66079afb96, 200, "sceGuBoneMatrix", },
 	{ 0xbe773f78afd1a70f, 128, "rand", },
 	{ 0xbf5d02ccb8514881, 108, "strcmp", },
@@ -487,6 +497,7 @@ static const HardHashTableEntry hardcodedHashes[] = {
 	{ 0xe8ad7719be44e7c8, 276, "strchr", },
 	{ 0xeabb9c1b4f83d2b4, 52, "memset_jak", }, // Crisis Core (US), Jak and Daxter (this is a slow memset and needs to have slow timing)
 	{ 0xeb0f7bf63d52ece9, 88, "strncat", },
+	{ 0xeb106b4bcf26898c, 13416, "syphonfilter_update_actor", }, // Syphon Filter: Dark Mirror (US)
 	{ 0xeb8c0834d8bbc28c, 416, "fmodf", },
 	{ 0xec9ad8df944a770b, 180, "codedarms_stencil_check", }, // Coded Arms: Contagion (EUR)
 	{ 0xed8918f378e9a563, 628, "sd_gundam_g_generation_download_frame", }, // SD Gundam G Generation Overworld
@@ -768,22 +779,6 @@ namespace MIPSAnalyst {
 	void Reset() {
 		std::lock_guard<std::recursive_mutex> guard(functions_lock);
 		functions.clear();
-		hashToFunction.clear();
-	}
-
-	void UpdateHashToFunctionMap() {
-		std::lock_guard<std::recursive_mutex> guard(functions_lock);
-		hashToFunction.clear();
-		// Really need to detect C++11 features with better defines.
-#if !PPSSPP_PLATFORM(IOS)
-		hashToFunction.reserve(functions.size());
-#endif
-		for (auto iter = functions.begin(); iter != functions.end(); iter++) {
-			AnalyzedFunction &f = *iter;
-			if (f.hasHash && f.size > 16) {
-				hashToFunction.emplace(f.hash, &f);
-			}
-		}
 	}
 
 	enum RegisterUsage {
@@ -909,32 +904,69 @@ namespace MIPSAnalyst {
 		return DetermineRegisterUsage(reg, addr, instrs) == USAGE_CLOBBERED;
 	}
 
-	void HashFunctions() {
+	// Ranges are (address, size), sorted by address and not overlapping.
+	static bool InsideRanges(const std::vector<std::pair<u32, u32>> &ranges, u32 start, u32 end) {
+		start &= 0x3FFFFFFF;
+		end &= 0x3FFFFFFF;
+		auto iter = std::upper_bound(ranges.begin(), ranges.end(), start, [](u32 address, const std::pair<u32, u32> &range) {
+			return address < (range.first & 0x3FFFFFFF);
+		});
+		if (iter == ranges.begin()) {
+			return false;
+		}
+		--iter;
+		const u32 rangeStart = iter->first & 0x3FFFFFFF;
+		return start >= rangeStart && end <= rangeStart + iter->second;
+	}
+
+	static void HashFunction(AnalyzedFunction &f, std::vector<u32> &buffer) {
+		if (!Memory::IsValidRange(f.start, f.end - f.start + 4)) {
+			return;
+		}
+
+		// Immediates are masked out, so relocations don't change the hash.
+		buffer.resize((f.end - f.start + 4) / 4);
+		size_t pos = 0;
+		for (u32 addr = f.start; addr <= f.end; addr += 4) {
+			u32 validbits = 0xFFFFFFFF;
+			MIPSOpcode instr = Memory::ReadUnchecked_Instruction(addr);
+			MIPSInfo flags = MIPSGetInfo(instr);
+			if (flags & IN_IMM16)
+				validbits &= ~0xFFFF;
+			if (flags & IN_IMM26)
+				validbits &= ~0x03FFFFFF;
+			buffer[pos++] = instr & validbits;
+		}
+
+		f.hash = CityHash64((const char *) &buffer[0], buffer.size() * sizeof(u32));
+		f.hasHash = true;
+	}
+
+	static void HashFunctions(const std::vector<std::pair<u32, u32>> &unchanged = {}) {
 		std::lock_guard<std::recursive_mutex> guard(functions_lock);
 		std::vector<u32> buffer;
 
 		for (auto iter = functions.begin(), end = functions.end(); iter != end; iter++) {
 			AnalyzedFunction &f = *iter;
-			if (!Memory::IsValidRange(f.start, f.end - f.start + 4)) {
+			// end is the last instruction.
+			if (f.hasHash && InsideRanges(unchanged, f.start, f.end + 4)) {
 				continue;
 			}
+			HashFunction(f, buffer);
+		}
+	}
 
-			// Immediates are masked out, so relocations don't change the hash.
-			buffer.resize((f.end - f.start + 4) / 4);
-			size_t pos = 0;
-			for (u32 addr = f.start; addr <= f.end; addr += 4) {
-				u32 validbits = 0xFFFFFFFF;
-				MIPSOpcode instr = Memory::ReadUnchecked_Instruction(addr);
-				MIPSInfo flags = MIPSGetInfo(instr);
-				if (flags & IN_IMM16)
-					validbits &= ~0xFFFF;
-				if (flags & IN_IMM26)
-					validbits &= ~0x03FFFFFF;
-				buffer[pos++] = instr & validbits;
+	// Hashes the functions overlapping start to end (inclusive), code just loaded or scanned, and any
+	// that never had one. Hashing all of them for each module loaded was much of the time it took.
+	static void HashFunctionsInRange(u32 start, u32 end) {
+		std::lock_guard<std::recursive_mutex> guard(functions_lock);
+		std::vector<u32> buffer;
+
+		for (AnalyzedFunction &f : functions) {
+			if (f.hasHash && (f.end < start || f.start > end)) {
+				continue;
 			}
-
-			f.hash = CityHash64((const char *) &buffer[0], buffer.size() * sizeof(u32));
-			f.hasHash = true;
+			HashFunction(f, buffer);
 		}
 	}
 
@@ -1187,21 +1219,32 @@ namespace MIPSAnalyst {
 		return insertSymbols;
 	}
 
-	void FinalizeScan(bool insertSymbols) {
-		HashFunctions();
+	static void ApplyHashMapInRange(u32 start, u32 end);
+	static void ReplaceFunctionsInRange(u32 start, u32 end);
+
+	void FinalizeScan(bool insertSymbols, u32 start, u32 end) {
+		// Code elsewhere was handled when it was scanned.
+		HashFunctionsInRange(start, end);
 
 		if (g_Config.bFuncHashMap || g_Config.bFuncReplacements) {
-			LoadBuiltinHashMap();
+			static bool builtinHashMapLoaded = false;
+			if (!builtinHashMapLoaded) {
+				LoadBuiltinHashMap();
+				builtinHashMapLoaded = true;
+			}
 			if (g_Config.bFuncHashMap) {
 				Path hashMapFilename = GetSysDirectory(DIRECTORY_SYSTEM) / "knownfuncs.ini";
 				LoadHashMap(hashMapFilename);
 				StoreHashMap(hashMapFilename);
+				// The file can name functions anywhere.
+				start = 0;
+				end = 0xFFFFFFFF;
 			}
 			if (insertSymbols) {
-				ApplyHashMap();
+				ApplyHashMapInRange(start, end);
 			}
 			if (g_Config.bFuncReplacements) {
-				ReplaceFunctions();
+				ReplaceFunctionsInRange(start, end);
 			}
 		}
 	}
@@ -1246,7 +1289,7 @@ namespace MIPSAnalyst {
 		fun.name[63] = 0;
 		functions.push_back(fun);
 
-		HashFunctions();
+		HashFunctionsInRange(fun.start, fun.end);
 	}
 
 	// endAddr is exclusive.
@@ -1262,7 +1305,6 @@ namespace MIPSAnalyst {
 
 		// Most of the time, functions from the same module will be contiguous in the vector, in address order.
 		FunctionsVector::iterator prevMatch = functions.end();
-		size_t originalSize = functions.size();
 		for (auto iter = functions.begin(); iter != functions.end(); ++iter) {
 			const bool hadPrevMatch = prevMatch != functions.end();
 			const bool match = iter->start >= startAddr && iter->start < endAddr;
@@ -1281,13 +1323,42 @@ namespace MIPSAnalyst {
 			functions.erase(prevMatch, functions.end());
 		}
 
-		RestoreReplacedInstructions(startAddr, endAddr);
+		RemoveReplacements(startAddr, endAddr);
+	}
 
-		if (functions.empty()) {
-			hashToFunction.clear();
-		} else if (originalSize != functions.size()) {
-			UpdateHashToFunctionMap();
+	void ScanFunctionsInRange(u32 addr, u32 size) {
+		addr = RoundDownToMultipleOf(addr, 4);
+		size = RoundUpToMultipleOf(size, 4);
+		bool insertSymbols = ScanForFunctions(addr, addr + size, true);
+		FinalizeScan(insertSymbols, addr, addr + size - 4);
+	}
+
+	u32 RemoveFunctionsInRange(u32 addr, u32 size) {
+		addr = RoundDownToMultipleOf(addr, 4);
+		size = RoundUpToMultipleOf(size, 4);
+
+		u32 funcAddr = g_symbolMap->GetFunctionStart(addr);
+		if (funcAddr == SymbolMap::INVALID_ADDRESS) {
+			funcAddr = g_symbolMap->GetNextSymbolAddress(addr, SymbolType::ST_FUNCTION);
 		}
+
+		u32 count = 0;
+		while (funcAddr < addr + size && funcAddr != SymbolMap::INVALID_ADDRESS) {
+			g_symbolMap->RemoveFunction(funcAddr, true);
+			++count;
+			funcAddr = g_symbolMap->GetNextSymbolAddress(addr, SymbolType::ST_FUNCTION);
+		}
+
+		if (count) {
+			ForgetFunctions(addr, addr + size);
+			g_symbolMap->SortSymbols();
+			UpdateHashMap();
+			ApplyHashMap();
+			if (g_Config.bFuncReplacements) {
+				ReplaceFunctions();
+			}
+		}
+		return count;
 	}
 
 	bool GetAnalyzedFunctionAt(u32 addr, AnalyzedFunction *out) {
@@ -1311,18 +1382,26 @@ namespace MIPSAnalyst {
 		return false;
 	}
 
-	void RehashFunctions() {
+	void RehashFunctions(const std::vector<std::pair<u32, u32>> &unchanged) {
+		std::vector<std::pair<u32, u32>> sorted = unchanged;
+		std::sort(sorted.begin(), sorted.end());
 		std::lock_guard<std::recursive_mutex> guard(functions_lock);
-		HashFunctions();
-		UpdateHashToFunctionMap();
+		HashFunctions(sorted);
+	}
+
+	// For the functions starting from start to end (inclusive).
+	static void ReplaceFunctionsInRange(u32 start, u32 end) {
+		std::lock_guard<std::recursive_mutex> guard(functions_lock);
+
+		for (const AnalyzedFunction &f : functions) {
+			if (f.start >= start && f.start <= end) {
+				InstallReplacements(f.start, f.hash, f.size);
+			}
+		}
 	}
 
 	void ReplaceFunctions() {
-		std::lock_guard<std::recursive_mutex> guard(functions_lock);
-
-		for (size_t i = 0; i < functions.size(); i++) {
-			WriteReplaceInstructions(functions[i].start, functions[i].hash, functions[i].size);
-		}
+		ReplaceFunctionsInRange(0, 0xFFFFFFFF);
 	}
 
 	void UpdateHashMap() {
@@ -1382,30 +1461,36 @@ namespace MIPSAnalyst {
 		fclose(file);
 	}
 
-	void ApplyHashMap() {
-		UpdateHashToFunctionMap();
+	// Names the functions starting from start to end (inclusive) that the hash map knows. A function
+	// can appear in several copies in memory, with the same hash, and they all get the name.
+	static void ApplyHashMapInRange(u32 start, u32 end) {
+		std::lock_guard<std::recursive_mutex> guard(functions_lock);
 
-		for (auto mf = hashMap.begin(), end = hashMap.end(); mf != end; ++mf) {
-			auto range = hashToFunction.equal_range(mf->hash);
-			if (range.first == range.second) {
+		HashMapFunc key;
+		for (AnalyzedFunction &f : functions) {
+			if (!f.hasHash || f.size <= 16 || f.start < start || f.start > end) {
+				continue;
+			}
+			key.hash = f.hash;
+			key.size = f.size;
+			auto mf = hashMap.find(key);
+			if (mf == hashMap.end()) {
 				continue;
 			}
 
-			// Yay, found a function.
-			for (auto iter = range.first; iter != range.second; ++iter) {
-				AnalyzedFunction &f = *iter->second;
-				if (f.hash == mf->hash && f.size == mf->size) {
-					truncate_cpy(f.name, mf->name);
+			truncate_cpy(f.name, mf->name);
 
-					std::string existingLabel = g_symbolMap->GetLabelString(f.start);
-					char defaultLabel[256];
-					// If it was renamed, keep it.  Only change the name if it's still the default.
-					if (existingLabel.empty() || existingLabel == DefaultFunctionName(defaultLabel, f.start)) {
-						g_symbolMap->SetLabelName(mf->name, f.start);
-					}
-				}
+			std::string existingLabel = g_symbolMap->GetLabelString(f.start);
+			char defaultLabel[256];
+			// If it was renamed, keep it.  Only change the name if it's still the default.
+			if (existingLabel.empty() || existingLabel == DefaultFunctionName(defaultLabel, f.start)) {
+				g_symbolMap->SetLabelName(mf->name, f.start);
 			}
 		}
+	}
+
+	void ApplyHashMap() {
+		ApplyHashMapInRange(0, 0xFFFFFFFF);
 	}
 
 	void LoadBuiltinHashMap() {
@@ -1548,7 +1633,7 @@ namespace MIPSAnalyst {
 			switch (opInfo & CONDTYPE_MASK) {
 			case CONDTYPE_EQ:
 				if (opInfo & IN_FPUFLAG) {	// fpu branch
-					info.conditionMet = currentMIPS->fpcond == 0;
+					info.conditionMet = cpu->GetFPCond() == 0;
 				} else {
 					info.conditionMet = (rt == rs);
 					if (MIPS_GET_RT(op) == MIPS_GET_RS(op))	{	// always true
@@ -1558,7 +1643,7 @@ namespace MIPSAnalyst {
 				break;
 			case CONDTYPE_NE:
 				if (opInfo & IN_FPUFLAG) {	// fpu branch
-					info.conditionMet = currentMIPS->fpcond != 0;
+					info.conditionMet = cpu->GetFPCond() != 0;
 				} else {
 					info.conditionMet = (rt != rs);
 					if (MIPS_GET_RT(op) == MIPS_GET_RS(op))	{	// always true

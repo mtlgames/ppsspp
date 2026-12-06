@@ -73,7 +73,8 @@ u32 FPL::GetMissingErrorCode() {
 
 int FPL::FindFreeBlock() {
 	for (int i = 0; i < nf.numBlocks; i++) {
-		int b = nextBlock++ % nf.numBlocks;
+		int b = nextBlock % nf.numBlocks;
+		nextBlock = b + 1;
 		if (!blocks[b]) {
 			return b;
 		}
@@ -117,6 +118,11 @@ void FPL::DoState(PointerWrap &p) {
 	FplWaitingThread dv = { 0 };
 	Do(p, waitingThreads, dv);
 	Do(p, pausedWaits);
+	// It's taken modulo the block count, but a negative one stays negative. Older versions let it
+	// overflow, so just restart the search.
+	if (p.mode == p.MODE_READ && nextBlock < 0) {
+		nextBlock = 0;
+	}
 }
 
 void SceKernelVplHeader::Init(u32 ptr, u32 size) {
@@ -834,7 +840,14 @@ public:
 		if (s >= 2) {
 			int allocType = BlockAllocatorToID(alloc);
 			Do(p, allocType);
-			alloc = BlockAllocatorFromID(allocType);
+			// From BlockAllocatorToID, so not a game's partition id: map it back without
+			// BlockAllocatorFromID's privilege check, which asks about whatever thread is current.
+			switch (allocType) {
+			case KERNEL_PARTITION_ID: alloc = &kernelMemory; break;
+			case USER_PARTITION_ID: alloc = &userMemory; break;
+			case VSHELL_PARTITION_ID: alloc = &volatileMemory; break;
+			default: alloc = nullptr; break;
+			}
 		}
 	}
 
@@ -910,7 +923,7 @@ u32 sceKernelGetBlockHeadAddr(SceUID id) {
 	}
 }
 
-static int sceKernelPrintf(const char *formatString) {
+static int sceKernelPrintf(MIPSState *mips, const char *formatString) {
 	if (!formatString)
 		return -1;
 
@@ -1034,6 +1047,8 @@ static int sceKernelPrintf(const char *formatString) {
 		return hleLogError(Log::Printf, 0, "UNIMPL fmt (%s, %08x, %08x, %08x)", format.c_str(), PARAM(1), PARAM(2), PARAM(3));
 }
 
+// The version lists match sysmem.prx 6.61. On a version outside its list, each setter hangs the PSP
+// instead of returning, so a game that does that has been modified. We log it and carry on.
 static int sceKernelSetCompiledSdkVersion(int sdkVersion) {
 	int sdkMainVersion = sdkVersion & 0xFFFF0000;
 	bool validSDK = false;
@@ -1059,7 +1074,7 @@ static int sceKernelSetCompiledSdkVersion(int sdkVersion) {
 	}
 
 	if (!validSDK) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion unknown SDK: %x", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1070,7 +1085,7 @@ static int sceKernelSetCompiledSdkVersion(int sdkVersion) {
 static int sceKernelSetCompiledSdkVersion370(int sdkVersion) {
 	int sdkMainVersion = sdkVersion & 0xFFFF0000;
 	if (sdkMainVersion != 0x03070000) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion370 unknown SDK: %x", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion370 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1080,10 +1095,9 @@ static int sceKernelSetCompiledSdkVersion370(int sdkVersion) {
 
 static int sceKernelSetCompiledSdkVersion380_390(int sdkVersion) {
 	int sdkMainVersion = sdkVersion & 0xFFFF0000;
-	if (sdkMainVersion != 0x03080000 && sdkMainVersion != 0x03090000) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion380_390 unknown SDK: %x", sdkVersion);
-		sdkVersion_ = sdkVersion;
-		flags_ |=  SCE_KERNEL_HASCOMPILEDSDKVERSION;
+	// 3.09 only without a minor version; 3.09.05 and 3.09.06 belong to 395.
+	if (sdkMainVersion != 0x03080000 && (sdkVersion & 0xFFFFFF00) != 0x03090000) {
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion380_390 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1098,7 +1112,7 @@ static int sceKernelSetCompiledSdkVersion395(int sdkVersion) {
 			&& sdkMainVersion != 0x04000500
 			&& sdkMainVersion != 0x03090500
 			&& sdkMainVersion != 0x03090600) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion395 unknown SDK: %x", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion395 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1111,7 +1125,7 @@ static int sceKernelSetCompiledSdkVersion600_602(int sdkVersion) {
 	if (sdkMainVersion != 0x06010000
 			&& sdkMainVersion != 0x06000000
 			&& sdkMainVersion != 0x06020000) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion600_602 unknown SDK: %x", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion600_602 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1124,7 +1138,7 @@ static int sceKernelSetCompiledSdkVersion500_505(int sdkVersion)
 	int sdkMainVersion = sdkVersion & 0xFFFF0000;
 	if (sdkMainVersion != 0x05000000
 			&& sdkMainVersion != 0x05050000) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion500_505 unknown SDK: %x", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion500_505 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1136,7 +1150,7 @@ static int sceKernelSetCompiledSdkVersion401_402(int sdkVersion) {
 	int sdkMainVersion = sdkVersion & 0xFFFF0000;
 	if (sdkMainVersion != 0x04010000
 			&& sdkMainVersion != 0x04020000) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion401_402 unknown SDK: %x", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion401_402 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1147,7 +1161,7 @@ static int sceKernelSetCompiledSdkVersion401_402(int sdkVersion) {
 static int sceKernelSetCompiledSdkVersion507(int sdkVersion) {
 	int sdkMainVersion = sdkVersion & 0xFFFF0000;
 	if (sdkMainVersion != 0x05070000) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion507 unknown SDK: %x", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion507 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1160,7 +1174,7 @@ static int sceKernelSetCompiledSdkVersion603_605(int sdkVersion) {
 	if (sdkMainVersion != 0x06040000
 			&& sdkMainVersion != 0x06030000
 			&& sdkMainVersion != 0x06050000) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion603_605 unknown SDK: %x", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion603_605 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1171,7 +1185,7 @@ static int sceKernelSetCompiledSdkVersion603_605(int sdkVersion) {
 static int sceKernelSetCompiledSdkVersion606(int sdkVersion) {
 	int sdkMainVersion = sdkVersion & 0xFFFF0000;
 	if (sdkMainVersion != 0x06060000) {
-		ERROR_LOG_REPORT(Log::sceKernel, "sceKernelSetCompiledSdkVersion606 unknown SDK: %x (would crash)", sdkVersion);
+		WARN_LOG(Log::sceKernel, "sceKernelSetCompiledSdkVersion606 unknown SDK: %x", sdkVersion);
 	}
 
 	sdkVersion_ = sdkVersion;
@@ -1599,7 +1613,7 @@ static u32 sceKernelAllocMemoryBlock(const char *pname, u32 type, u32 size, u32 
 		return hleNoLog(SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCKTYPE);
 	}
 	if (size == 0) {
-		WARN_LOG_REPORT(Log::sceKernel, "sceKernelAllocMemoryBlock(%s): invalid size %x", pname, size);
+		WARN_LOG(Log::sceKernel, "sceKernelAllocMemoryBlock(%s): invalid size %x", pname, size);
 		return hleNoLog(SCE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED);
 	}
 	if (!pname) {
@@ -1699,6 +1713,11 @@ struct TLSPL : public KernelObject {
 		Do(p, waitingThreads);
 		Do(p, next);
 		Do(p, usage);
+		// Both index arrays.
+		if (p.mode == p.MODE_READ && (ntls.index < 0 || ntls.index >= TLSPL_NUM_INDEXES || usage.size() != (size_t)ntls.totalBlocks)) {
+			ERROR_LOG(Log::SaveState, "TLSPL: bad index %d or block count %d (%d used) in savestate", ntls.index, ntls.totalBlocks, (int)usage.size());
+			p.SetError(p.ERROR_FAILURE);
+		}
 	}
 
 	NativeTlspl ntls;
@@ -1813,25 +1832,20 @@ void __KernelTlsplThreadEnd(SceUID threadID)
 			tls->waitingThreads.erase(std::remove(tls->waitingThreads.begin(), tls->waitingThreads.end(), threadID), tls->waitingThreads.end());
 	}
 
-	// Unlock all pools the thread had locked.
+	// Unlock all pools the thread had locked. Freeing mutates the map, so collect them first.
+	std::vector<SceUID> lockedIDs;
 	auto locked = tlsplThreadEndChecks.equal_range(threadID);
-	for (TlsplMap::iterator iter = locked.first; iter != locked.second; ++iter)
-	{
-		SceUID tlsID = iter->second;
-		TLSPL *tls = kernelObjects.Get<TLSPL>(tlsID, error);
-
-		if (tls)
-		{
-			__KernelFreeTls(tls, threadID);
-
-			// Restart the loop, freeing mutated it.
-			locked = tlsplThreadEndChecks.equal_range(threadID);
-			iter = locked.first;
-			if (locked.first == locked.second)
-				break;
-		}
+	for (TlsplMap::iterator iter = locked.first; iter != locked.second; ++iter) {
+		lockedIDs.push_back(iter->second);
 	}
 	tlsplThreadEndChecks.erase(locked.first, locked.second);
+
+	for (SceUID tlsID : lockedIDs) {
+		TLSPL *tls = kernelObjects.Get<TLSPL>(tlsID, error);
+		if (tls) {
+			__KernelFreeTls(tls, threadID);
+		}
+	}
 }
 
 SceUID sceKernelCreateTlspl(const char *name, u32 partition, u32 attr, u32 blockSize, u32 count, u32 optionsPtr) {

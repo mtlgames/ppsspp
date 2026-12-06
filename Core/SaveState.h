@@ -36,6 +36,13 @@ namespace SaveState {
 	};
 	typedef std::function<void(Status status, std::string_view message, std::string_view metadata)> Callback;
 
+	// The whole state, for CChunkFileReader. libretro uses it directly.
+	struct SaveStart {
+		void DoState(PointerWrap &p);
+		// Rewind snapshots and verification don't count towards IsStale().
+		bool countsAsSave = true;
+	};
+
 	static const char * const SCREENSHOT_EXTENSION = "jpg";
 
 	void Init();
@@ -61,6 +68,8 @@ namespace SaveState {
 
 	// Checks whether there's an existing save in the specified slot.
 	bool HasSaveInSlot(std::string_view gamePrefix, int slot);
+	// A save to the slot was asked for and isn't written yet. UIMessage::SAVESTATE_SLOT_SAVED says when it ends.
+	bool IsSlotSavePending(std::string_view gamePrefix, int slot);
 	bool HasUndoSaveInSlot(std::string_view gamePrefix, int slot);
 	bool HasUndoLastSave(std::string_view gamePrefix);
 	bool HasUndoLoad(std::string_view gamePrefix);
@@ -87,6 +96,25 @@ namespace SaveState {
 
 	std::string GetTitle(const Path &filename);
 
+	// What the game was booted from. Stored in states, so the values are fixed.
+	enum class BootType : u8 {
+		UNKNOWN = 0,
+		ISO = 1,
+		PBP = 2,
+		ELF = 3,
+		DISC_DIRECTORY = 4,
+	};
+
+	// What a boot needs to know about a state before it's loaded.
+	struct BootInfo {
+		std::string discID;
+		std::string discVersion;
+		BootType bootType = BootType::UNKNOWN;
+	};
+
+	// Reads only the start of the state. Fails for states older than the disc ID in them.
+	bool PeekBootInfo(const Path &filename, BootInfo *info, std::string *error);
+
 	// Load the specified file into the current state (async.) The file is read while emulation goes
 	// on, and the state applied in a later Process().
 	// Returns true if queued. The callback runs from Process(), once the state has been applied.
@@ -102,11 +130,11 @@ namespace SaveState {
 	CChunkFileReader::Error LoadFromRam(std::vector<u8> &state, std::string *errorString);
 
 	// For testing / automated tests.  Runs a save state verification pass (async.)
-	// Warning: callback will be called on a different thread.
+	// The callback runs from Process().
 	bool Verify(Callback callback = Callback());
 
 	// To go back to a previous snapshot (only if enabled.)
-	// Warning: callback will be called on a different thread.
+	// The callback runs from Process(), once the snapshot has been applied.
 	bool Rewind(Callback callback = Callback());
 
 	// Returns true if there are rewind snapshots available.
@@ -126,7 +154,9 @@ namespace SaveState {
 	bool IsOldVersion();
 
 	// Check if there's any save stating needing to be done.  Normally called once per frame.
-	void Process();
+	// While the game is paused (under the pause menu, say), pass false: there's nothing new to take
+	// rewind snapshots of.
+	void Process(bool takeRewindSnapshots = true);
 
 	// Notify save state code that new save data has been written.
 	void NotifySaveData();

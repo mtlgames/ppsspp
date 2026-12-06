@@ -138,12 +138,34 @@ static bool SpriteUPlaneShort(const TransformedVertex &a, const TransformedVerte
 	return !GESpriteUPlaneExact((int64_t)(left.x * 16.0f), top, (int64_t)(right.x * 16.0f), bottom, left.u / texW, right.u / texW);
 }
 
+// For a CLUT8 depal, which byte of each framebuffer pixel a through-mode sprite reads, or -1 if that varies across
+// it. It's the same everywhere when u steps by a whole number of pixels per pixel. Worked out like the shader does,
+// at a pixel center (u in texels, which are bytes).
+static int SpriteDepalByte(const TransformedVertex &a, const TransformedVertex &b, float uNudge, int bytesPerPixel, int xOffset) {
+	if ((a.x < b.x) != (a.y < b.y))
+		return -1;
+	const TransformedVertex &left = a.x <= b.x ? a : b;
+	const TransformedVertex &right = a.x <= b.x ? b : a;
+	const double width = (double)right.x - (double)left.x;
+	if (width <= 0.0)
+		return -1;
+	const double dudx = ((double)right.u - (double)left.u) / width;
+	if (dudx != floor(dudx) || fmod(dudx, (double)bytesPerPixel) != 0.0)
+		return -1;
+	const double centerX = floor((double)left.x) + 0.5;
+	const double u = (double)left.u + (centerX - (double)left.x) * dudx - (double)uNudge;
+	const int64_t byte = (int64_t)floor(floor(u * 16.0 + 0.015) / 16.0) + xOffset;
+	return (int)(((byte % bytesPerPixel) + bytesPerPixel) % bytesPerPixel);
+}
+
 SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, int prim, u32 vertType, const DecVtxFormat &decVtxFormat, int numDecodedVerts, int vertsSize, int vertexCount, u16 *&inds, int indsSize, SoftwareTransformResult *result) {
 	// These primitive are not handled.
 	_dbg_assert_(prim != GE_PRIM_KEEP_PREVIOUS && prim != GE_PRIM_TRIANGLE_FAN && prim != GE_PRIM_TRIANGLE_STRIP && prim != GE_PRIM_LINE_STRIP);
 
 	const bool throughmode = (vertType & GE_VTYPE_THROUGH_MASK) != 0;
 	const bool lmode = gstate.isUsingSecondaryColor() && gstate.isLightingEnabled();
+	// Only ExpandRectangles sets this, for the draw it expands.
+	gstate_c.nextDepalLockedByte = 0;
 
 	TransformedVertex *transformed = params.transformed;
 	VertexReader reader(params.decoded, decVtxFormat, vertType);
@@ -511,6 +533,9 @@ static void ClipTrianglesAgainstNearPlane(
 		}
 		// Case 2: Entirely visible
 		else if (insideCount == 3) {
+			if (numIndicesOut + 3 > maxIndicesOut) {
+				continue;
+			}
 			indicesOut[numIndicesOut++] = idx0;
 			indicesOut[numIndicesOut++] = idx1;
 			indicesOut[numIndicesOut++] = idx2;
@@ -523,6 +548,10 @@ static void ClipTrianglesAgainstNearPlane(
 		}
 		// Case 4: Partially clipped
 		else {
+			// Clipping adds two vertices and up to two triangles. Drop the triangle if they don't fit.
+			if (transformedCount + 2 > maxTransformed || numIndicesOut + 6 > maxIndicesOut) {
+				continue;
+			}
 			stats->clippedTriangles++;
 
 			// We need to organize vertices cleanly to calculate intersections.
@@ -894,7 +923,7 @@ static SoftwareTransformAction ProjectClipAndExpand(SoftwareTransformParams &par
 			if (gstate.isDepthClipEnabled()) {
 				const u16 *indsIn = (const u16 *)inds;
 				int newIndexCount = 0;
-				ClipTrianglesAgainstNearPlane(transformed, numDecodedVerts, 65536, inds, vertexCount, indsOut, newIndexCount, 65336, params.trianglesReversed, &result->stats);
+				ClipTrianglesAgainstNearPlane(transformed, numDecodedVerts, std::min(vertsSize, 65536), inds, vertexCount, indsOut, newIndexCount, indsSize - vertexCount, params.trianglesReversed, &result->stats);
 				drawIndexCount = newIndexCount;
 			} else {
 				std::vector<int> outsideZ;
@@ -1002,6 +1031,20 @@ static SoftwareTransformAction ProjectClipAndExpand(SoftwareTransformParams &par
 	return SW_DRAW_INDEXED;
 }
 
+// A sprite with its corners on pixel centers (x.5), as the PS1 emulator draws them. Above 1x it covers
+// half a pixel more on the right and bottom and reads its neighbours' texels (seams between tiles).
+// Moved back half a pixel, with its texture coordinates, it draws the same at 1x.
+static bool IsHalfPixelSprite(const TransformedVertex &tl, const TransformedVertex &br) {
+	auto onCenter = [](float f) {
+		const float frac = f - floorf(f);
+		return frac > 0.49f && frac < 0.51f;
+	};
+	if (!onCenter(tl.x) || !onCenter(tl.y) || !onCenter(br.x) || !onCenter(br.y)) {
+		return false;
+	}
+	return br.x > tl.x && br.y > tl.y;
+}
+
 static bool ExpandRectangles(int vertexCount, int &numDecodedVerts, int vertsSize, u16 *&inds, int indsSize, const TransformedVertex *transformed, TransformedVertex *transformedExpanded, int *drawIndexCount, bool throughmode, bool *pixelMappedExactly) {
 	// Before we start, do a sanity check - does the output fit?
 	// The expanded indices are written after the input ones, at inds + vertexCount.
@@ -1030,26 +1073,37 @@ static bool ExpandRectangles(int vertexCount, int &numDecodedVerts, int vertsSiz
 		vScale /= gstate_c.curTextureHeight;
 	}
 
+	// Look for pixel mapping, two ways at once:
+	// - pixelMapped (with smart 2D filtering): each rect is 1:1 in at least one direction. Turns the texture filter
+	//   off and the sprite border fix with it. This one can change what's on screen.
+	// - exactlyPixelMapped: each rect is 1:1 in both directions at a whole-texel offset, so every pixel center lands
+	//   on a texel center and bilinear gives the nearest texel anyway. Shader depal filters by hand, with four
+	//   texel and four palette lookups per pixel, a lot for a slow GPU on a full-screen pass (DBZ Tenkaichi Tag
+	//   Team has two per frame), so for it this turns the filter off without changing anything. Positions are only
+	//   in pixels in through mode.
 	bool pixelMapped = g_Config.bSmart2DTexFiltering && !gstate_c.textureIsVideo;
-	if (pixelMapped) {
-		// Check for pixel mapping. If we find pixel mapping, abandon spriteBorderFix.
-		for (int i = 0; i < vertexCount; i += 2) {
-			const TransformedVertex &transVtxTL = transformed[indsIn[i + 0]];
-			const TransformedVertex &transVtxBR = transformed[indsIn[i + 1]];
-
-			if (pixelMapped) {
-				float dx = transVtxBR.x - transVtxTL.x;
-				float dy = transVtxBR.y - transVtxTL.y;
-				float du = transVtxBR.u - transVtxTL.u;
-				float dv = transVtxBR.v - transVtxTL.v;
-
-				// NOTE: We will accept it as pixel mapped if only one dimension is stretched. This fixes dialog frames in FFI.
-				// Though, there could be false positives in other games due to this. Let's see if it is a problem...
-				if (dx <= 0 || dy <= 0 || (dx != du && dy != dv)) {
-					pixelMapped = false;
-					break;
-				}
-			}
+	bool exactlyPixelMapped = throughmode && gstate_c.shaderDepalMode != ShaderDepalMode::OFF;
+	for (int i = 0; i < vertexCount && (pixelMapped || exactlyPixelMapped); i += 2) {
+		const TransformedVertex &transVtxTL = transformed[indsIn[i + 0]];
+		const TransformedVertex &transVtxBR = transformed[indsIn[i + 1]];
+		const float dx = transVtxBR.x - transVtxTL.x;
+		const float dy = transVtxBR.y - transVtxTL.y;
+		const float du = transVtxBR.u - transVtxTL.u;
+		const float dv = transVtxBR.v - transVtxTL.v;
+		if (dx <= 0 || dy <= 0) {
+			pixelMapped = false;
+			exactlyPixelMapped = false;
+			break;
+		}
+		// NOTE: We will accept it as pixel mapped if only one dimension is stretched. This fixes dialog frames in FFI.
+		// Though, there could be false positives in other games due to this. Let's see if it is a problem...
+		if (dx != du && dy != dv) {
+			pixelMapped = false;
+		}
+		const float offsetU = transVtxTL.u - transVtxTL.x;
+		const float offsetV = transVtxTL.v - transVtxTL.y;
+		if (dx != du || dy != dv || offsetU != floorf(offsetU) || offsetV != floorf(offsetV)) {
+			exactlyPixelMapped = false;
 		}
 	}
 
@@ -1074,6 +1128,10 @@ static bool ExpandRectangles(int vertexCount, int &numDecodedVerts, int vertsSiz
 		}
 	}
 
+	// The sprite border fix moves the UVs off the texel centers.
+	if (spriteBorderFixL != 0.0f || spriteBorderFixR != 0.0f || spriteBorderFixT != 0.0f || spriteBorderFixB != 0.0f) {
+		exactlyPixelMapped = false;
+	}
 
 	// Like the software renderer's ProcessRect: rectangles aren't clipped, one with a vertex behind the camera
 	// or outside the screen range is dropped whole. With depth clamp, a vertex past the near plane is exempt
@@ -1102,12 +1160,21 @@ static bool ExpandRectangles(int vertexCount, int &numDecodedVerts, int vertsSiz
 	// little, 0.03 of the GE's 1/16 texel step, which the shader's truncation then follows.
 	const bool nudgeShortU = throughmode && gstate_c.shaderDepalMode == ShaderDepalMode::CLUT8;
 	const double texW = (double)gstate.getTextureWidth(0);
+	// Pixel centers on a byte edge also make the shader's byte choice fragile: interpolation error (worse at high
+	// render scales and on mobile GPUs) flips some to the other byte, which shows up as lines of wrong CLUT colors.
+	// When every pixel of the draw reads the same byte, tell the shader which.
+	const int depalBytesPerPixel = gstate_c.depalTextureFormat == GE_FORMAT_8888 ? 4 : 2;
+	int lockedByte = nudgeShortU ? -2 : -1;  // -2: no sprite yet.
 
 	int outVerts = 0;
 	for (int i = 0; i < vertexCount; i += 2) {
 		const TransformedVertex &transVtxTL = transformed[indsIn[i + 0]];
 		const TransformedVertex &transVtxBR = transformed[indsIn[i + 1]];
 		const float uNudge = nudgeShortU && SpriteUPlaneShort(transVtxTL, transVtxBR, texW) ? 0.03f / 16.0f : 0.0f;
+		if (lockedByte != -1) {
+			const int spriteByte = SpriteDepalByte(transVtxTL, transVtxBR, uNudge, depalBytesPerPixel, gstate_c.curTextureXOffset);
+			lockedByte = (lockedByte == -2 || lockedByte == spriteByte) ? spriteByte : -1;
+		}
 
 		if (!throughmode && (outsideRange(transVtxTL) || outsideRange(transVtxBR))) {
 			continue;
@@ -1153,6 +1220,26 @@ static bool ExpandRectangles(int vertexCount, int &numDecodedVerts, int vertsSiz
 		trans[3].v = (transVtxBR.v - spriteBorderFixB) * vScale;
 		trans[3].z = z;
 
+		if (PSP_CoreParameter().compat.flags().SnapHalfPixelSprites && gstate.isTextureMapEnabled()) {
+			// In texels for through mode (scaled below), else normalized.
+			const float texW = throughmode ? 1.0f : (float)gstate.getTextureWidth(0);
+			const float texH = throughmode ? 1.0f : (float)gstate.getTextureHeight(0);
+			if (IsHalfPixelSprite(transVtxTL, transVtxBR)) {
+				// Half a pixel in texture coordinates. Plus a nudge in: a scaled sprite can sample right on a
+				// texel edge, where interpolation here can fall short of the texel the GE reads.
+				const float du = 0.5f * (transVtxBR.u - transVtxTL.u) / (transVtxBR.x - transVtxTL.x) * (throughmode ? uScale : 1.0f);
+				const float dv = 0.5f * (transVtxBR.v - transVtxTL.v) / (transVtxBR.y - transVtxTL.y) * (throughmode ? vScale : 1.0f);
+				const float nudgeU = (1.0f / 64.0f) / texW * (throughmode ? uScale : 1.0f);
+				const float nudgeV = (1.0f / 64.0f) / texH * (throughmode ? vScale : 1.0f);
+				for (int c = 0; c < 4; c++) {
+					trans[c].x -= 0.5f;
+					trans[c].y -= 0.5f;
+					trans[c].u += nudgeU - du;
+					trans[c].v += nudgeV - dv;
+				}
+			}
+		}
+
 		// That's the four corners. Now process UV rotation.
 		// TODO: Should we apply the sprite border fix before or after rotation? Likely after, right?
 		RotateUV(trans);
@@ -1172,8 +1259,9 @@ static bool ExpandRectangles(int vertexCount, int &numDecodedVerts, int vertsSiz
 	}
 	numDecodedVerts = outVerts;
 	inds = newInds;
-	*pixelMappedExactly = pixelMapped;
+	*pixelMappedExactly = pixelMapped || exactlyPixelMapped;
 	*drawIndexCount = indsOut - newInds;
+	gstate_c.nextDepalLockedByte = lockedByte >= 0 ? (u8)(lockedByte + 1) : 0;
 	return true;
 }
 
@@ -1436,8 +1524,7 @@ u32 NormalizeVertices(SimpleVertex *sverts, u8 *bufPtr, const u8 *inPtr, int low
 	const int count = upperBound + 1 - lowerBound;
 	dec->DecodeVerts(bufPtr, inPtr + lowerBound * dec->VertexSize(), &uvScale, count);
 
-	// OK, morphing eliminated but bones still remain to be taken care of.
-	// Let's do a partial software transform where we only do skinning.
+	// The decoder has morphed and skinned them.
 
 	VertexReader reader(bufPtr, dec->GetDecVtxFmt(), vertType);
 
@@ -1448,80 +1535,29 @@ u32 NormalizeVertices(SimpleVertex *sverts, u8 *bufPtr, const u8 *inPtr, int low
 		(u8)gstate.getMaterialAmbientA(),
 	};
 
-	// Let's have two separate loops, one for non skinning and one for skinning.
-	if (!dec->skinInDecode && (vertType & GE_VTYPE_WEIGHT_MASK) != GE_VTYPE_WEIGHT_NONE) {
-		int numBoneWeights = vertTypeGetNumBoneWeights(vertType);
-		for (int i = lowerBound; i <= upperBound; i++) {
-			reader.Goto(i - lowerBound);
-			SimpleVertex &sv = sverts[i];
-			if (vertType & GE_VTYPE_TC_MASK) {
-				reader.ReadUV(sv.uv);
-			}
-
-			if (vertType & GE_VTYPE_COL_MASK) {
-				sv.color_32 = reader.ReadColor0_8888();
-			} else {
-				memcpy(sv.color, defaultColor, 4);
-			}
-
-			float nrm[3], pos[3];
-			float bnrm[3], bpos[3];
-
-			if (vertType & GE_VTYPE_NRM_MASK) {
-				// Normals are generated during tessellation anyway, not sure if any need to supply
-				reader.ReadNrm(nrm);
-			} else {
-				nrm[0] = 0;
-				nrm[1] = 0;
-				nrm[2] = 1.0f;
-			}
-			reader.ReadPosAuto(pos);
-
-			// Apply skinning transform directly
-			float weights[8];
-			reader.ReadWeights(weights);
-			// Skinning
-			Vec3Packedf psum(0, 0, 0);
-			Vec3Packedf nsum(0, 0, 0);
-			for (int w = 0; w < numBoneWeights; w++) {
-				if (weights[w] != 0.0f) {
-					Vec3ByMatrix43(bpos, pos, gstate.boneMatrix + w * 12);
-					Vec3Packedf tpos(bpos);
-					psum += tpos * weights[w];
-
-					Norm3ByMatrix43(bnrm, nrm, gstate.boneMatrix + w * 12);
-					Vec3Packedf tnorm(bnrm);
-					nsum += tnorm * weights[w];
-				}
-			}
-			sv.pos = psum;
-			sv.nrm = nsum;
+	for (int i = lowerBound; i <= upperBound; i++) {
+		reader.Goto(i - lowerBound);
+		SimpleVertex &sv = sverts[i];
+		if (vertType & GE_VTYPE_TC_MASK) {
+			reader.ReadUV(sv.uv);
+		} else {
+			sv.uv[0] = 0.0f;  // This will get filled in during tessellation
+			sv.uv[1] = 0.0f;
 		}
-	} else {
-		for (int i = lowerBound; i <= upperBound; i++) {
-			reader.Goto(i - lowerBound);
-			SimpleVertex &sv = sverts[i];
-			if (vertType & GE_VTYPE_TC_MASK) {
-				reader.ReadUV(sv.uv);
-			} else {
-				sv.uv[0] = 0.0f;  // This will get filled in during tessellation
-				sv.uv[1] = 0.0f;
-			}
-			if (vertType & GE_VTYPE_COL_MASK) {
-				sv.color_32 = reader.ReadColor0_8888();
-			} else {
-				memcpy(sv.color, defaultColor, 4);
-			}
-			if (vertType & GE_VTYPE_NRM_MASK) {
-				// Normals are generated during tessellation anyway, not sure if any need to supply
-				reader.ReadNrm((float *)&sv.nrm);
-			} else {
-				sv.nrm.x = 0.0f;
-				sv.nrm.y = 0.0f;
-				sv.nrm.z = 1.0f;
-			}
-			reader.ReadPosAuto((float *)&sv.pos);
+		if (vertType & GE_VTYPE_COL_MASK) {
+			sv.color_32 = reader.ReadColor0_8888();
+		} else {
+			memcpy(sv.color, defaultColor, 4);
 		}
+		if (vertType & GE_VTYPE_NRM_MASK) {
+			// Normals are generated during tessellation anyway, not sure if any need to supply
+			reader.ReadNrm((float *)&sv.nrm);
+		} else {
+			sv.nrm.x = 0.0f;
+			sv.nrm.y = 0.0f;
+			sv.nrm.z = 1.0f;
+		}
+		reader.ReadPosAuto((float *)&sv.pos);
 	}
 
 	// Okay, there we are! Return the new type (but keep the index bits)

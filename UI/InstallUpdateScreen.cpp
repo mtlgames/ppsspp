@@ -31,6 +31,7 @@
 #include "Core/ConfigValues.h"
 #include "Core/Util/PathUtil.h"
 
+#include "UI/BackgroundAudio.h"
 #include "UI/InstallUpdateScreen.h"
 #include "UI/MiscViews.h"
 #include "UI/EmuScreen.h"
@@ -87,7 +88,21 @@ void InstallUpdateScreen::CreateContentViews(UI::ViewGroup *parent) {
 			newVersion.clear();
 		}
 
-		if (newVersion != installed_.version) {
+		const int installedNumber = FirmwareVersionToInt(installed_.version);
+		const int newNumber = FirmwareVersionToInt(newVersion);
+		if (newNumber != 0 && installedNumber != 0 && newNumber < installedNumber) {
+			// Installing resets the registry version, so the XMB rewrites its settings at its next start.
+			container->Add(new NoticeView(NoticeLevel::WARN, di->T("Confirm Overwrite"),
+				ApplySafeSubstitutions(
+					iz->T("DowngradeFirmware", "Firmware %1 is installed. Going back to the older %2 resets the XMB's settings, like the theme and colors, the next time it starts."),
+					installed_.version, newVersion)));
+		} else if (newNumber != 0 && installedNumber != 0 && newNumber > installedNumber) {
+			// Nothing is lost, so not a warning.
+			container->Add(new NoticeView(NoticeLevel::INFO, di->T("Confirm Overwrite"),
+				ApplySafeSubstitutions(
+					iz->T("UpgradeFirmware", "Firmware %1 is installed. Upgrading to %2 replaces it and keeps the XMB's settings."),
+					installed_.version, newVersion)));
+		} else if (newVersion != installed_.version) {
 			const std::string_view unknown = "N/A";
 			container->Add(new NoticeView(NoticeLevel::WARN, di->T("Confirm Overwrite"),
 				ApplySafeSubstitutions(
@@ -101,7 +116,7 @@ void InstallUpdateScreen::CreateContentViews(UI::ViewGroup *parent) {
 	container->Add(new Spacer(12.0f));
 }
 
-void InstallUpdateScreen::CreateSettingsViews(UI::ViewGroup *parent) {
+void InstallUpdateScreen::CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) {
 	using namespace UI;
 
 	auto iz = GetI18NCategory(I18NCat::INSTALLZIP);
@@ -114,7 +129,8 @@ void InstallUpdateScreen::CreateSettingsViews(UI::ViewGroup *parent) {
 	});
 
 	if (allowRun_) {
-		Choice *runChoice = container->Add(new Choice(dev->T("Run"), ImageID("I_PLAY")));
+		// Not actually likely to work in any meaningful way, so we show a warning icon.
+		Choice *runChoice = container->Add(new Choice(dev->T("Run"), ImageID("I_WARNING")));
 		runChoice->OnClick.Add([this](UI::EventParams &e) {
 			screenManager()->switchScreen(new EmuScreen(path_));
 		});
@@ -207,6 +223,8 @@ void InstallUpdateScreen::update() {
 		if (state_->success) {
 			INFO_LOG(Log::Loader, "Installed firmware %s: %d files, %d failed", state_->stats.firmwareVersion.c_str(),
 				state_->stats.written, state_->stats.failed);
+			// Its XMB sounds become our UI sounds.
+			g_BackgroundAudio.SFX().ReloadSamples();
 		} else {
 			ERROR_LOG(Log::Loader, "Failed to install the updater: %s", state_->error.c_str());
 		}

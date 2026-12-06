@@ -8,9 +8,11 @@
 
 #if PPSSPP_PLATFORM(ANDROID)
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstdint>
 
+#include <map>
 #include <sstream>
 #include <queue>
 #include <mutex>
@@ -59,6 +61,7 @@ struct JNIEnv {};
 #define JNI_VERSION_1_6 16
 #endif
 
+#include "Common/Data/Text/I18n.h"
 #include "Common/Log.h"
 #include "Common/LogReporting.h"
 
@@ -69,12 +72,14 @@ struct JNIEnv {};
 #include "Common/GPU/OpenGL/GLFeatures.h"
 
 #include "Common/System/Display.h"
+#include "Common/GPU/thin3d.h"
 #include "Common/System/NativeApp.h"
 #include "Common/System/System.h"
 #include "Common/System/OSD.h"
 #include "Common/System/Request.h"
 #include "Common/Thread/ThreadUtil.h"
 #include "Common/File/Path.h"
+#include "Common/File/FileUtil.h"
 #include "Common/File/DirListing.h"
 #include "Common/File/VFS/VFS.h"
 #include "Common/File/VFS/DirectoryReader.h"
@@ -89,6 +94,7 @@ struct JNIEnv {};
 #include "Common/VR/PPSSPPVR.h"
 #include "Common/GPU/Vulkan/VulkanLoader.h"
 #include "Common/GPU/GraphicsContext.h"
+#include "Common/GPU/Vulkan/VulkanContext.h"
 #include "Common/GPU/Vulkan/VulkanGraphicsContext.h"
 #include "android/jni/AndroidEGLGraphicsContext.h"
 #include "Common/StringUtils.h"
@@ -99,6 +105,8 @@ struct JNIEnv {};
 #include "Core/ConfigValues.h"
 #include "Core/Loaders.h"
 #include "Core/KeyMap.h"
+#include "Core/Util/RecentFiles.h"
+#include "Core/Util/PSARUnpack.h"
 #include "Core/System.h"
 #include "Core/EmuThread.h"
 #include "Core/HLE/sceUsbCam.h"
@@ -107,6 +115,7 @@ struct JNIEnv {};
 #include "UI/GameInfoCache.h"
 
 #include "app-android.h"
+#include "android/jni/PerformanceHint.h"
 
 AndroidAudioState *g_audioState;
 
@@ -125,6 +134,9 @@ static std::vector<FrameCommand> g_frameCommands;
 static std::string systemName;
 static std::string langRegion;
 static std::string boardName;
+// The name the user gave the device (like "Galaxy S26"). Set from the UI thread.
+static std::mutex g_deviceNameLock;
+static std::string g_deviceName;
 
 std::string g_externalDir;  // Original external dir (root of Android storage).
 std::string g_extFilesDir;  // App private external dir.
@@ -163,7 +175,13 @@ static float g_safeInsetLeft = 0.0;
 static float g_safeInsetRight = 0.0;
 static float g_safeInsetTop = 0.0;
 static float g_safeInsetBottom = 0.0;
+static float g_navBarInsetLeft = 0.0;
+static float g_navBarInsetRight = 0.0;
+static float g_navBarInsetTop = 0.0;
+static float g_navBarInsetBottom = 0.0;
 static bool g_hasCameraCutout = false;
+static bool g_hasAccelerometer = false;
+static bool g_hasGyro = false;
 
 // Global ref. Written on the UI thread under g_activityLock. Other threads go through Android_GetActivity.
 static jobject ppssppActivity;
@@ -199,6 +217,10 @@ static void SetPermissionStatusFromJava(std::string_view name, PermissionStatus 
 }
 
 static GraphicsContext *graphicsContext;
+
+// The latest surface size from backbufferResize, width in the high half, for Vulkan to check the surface's extent
+// against. Atomic rather than under g_pendingResizeLock (below), since a resize applied directly can recreate the swapchain.
+static std::atomic<uint64_t> g_surfaceSize;
 
 #if PPSSPP_ARCH(ARMV7)
 // Old Android workaround
@@ -322,6 +344,11 @@ std::string System_GetProperty(SystemProperty prop) {
 		return langRegion;
 	case SYSPROP_BOARDNAME:
 		return boardName;
+	case SYSPROP_DEVICE_NAME:
+	{
+		std::lock_guard<std::mutex> guard(g_deviceNameLock);
+		return g_deviceName;
+	}
 	case SYSPROP_BUILD_VERSION:
 		return PPSSPP_GIT_VERSION;
 	case SYSPROP_INSTALLER_NAME:
@@ -379,6 +406,14 @@ float System_GetPropertyFloat(SystemProperty prop) {
 		return g_safeInsetTop * display_scale_y * g_display.dpi_scale_y;
 	case SYSPROP_DISPLAY_SAFE_INSET_BOTTOM:
 		return g_safeInsetBottom * display_scale_y * g_display.dpi_scale_y;
+	case SYSPROP_DISPLAY_NAVBAR_INSET_LEFT:
+		return g_navBarInsetLeft * display_scale_x * g_display.dpi_scale_x;
+	case SYSPROP_DISPLAY_NAVBAR_INSET_RIGHT:
+		return g_navBarInsetRight * display_scale_x * g_display.dpi_scale_x;
+	case SYSPROP_DISPLAY_NAVBAR_INSET_TOP:
+		return g_navBarInsetTop * display_scale_y * g_display.dpi_scale_y;
+	case SYSPROP_DISPLAY_NAVBAR_INSET_BOTTOM:
+		return g_navBarInsetBottom * display_scale_y * g_display.dpi_scale_y;
 	default:
 		return -1;
 	}
@@ -404,6 +439,8 @@ bool System_GetPropertyBool(SystemProperty prop) {
 		return androidVersion >= 11;  // honeycomb
 	case SYSPROP_HAS_TEXT_CLIPBOARD:
 		return true;
+	case SYSPROP_HAS_DEEP_LINKS:
+		return true;  // The game's content URI, launchable through an intent.
 	case SYSPROP_CAN_LAUNCH_URL:
 		return true;
 	case SYSPROP_HAS_OPEN_DIRECTORY:
@@ -462,8 +499,14 @@ bool System_GetPropertyBool(SystemProperty prop) {
 		}
 	case SYSPROP_HAS_KEYBOARD:
 		return deviceType != DEVICE_TYPE_VR;
+	case SYSPROP_KEYBOARD_IS_SOFT:
+		// Even with a hardware keyboard connected, the soft one can still be shown.
+		return true;
 	case SYSPROP_HAS_ACCELEROMETER:
-		return deviceType == DEVICE_TYPE_MOBILE;
+		// A headset has the sensors, but tilting it isn't tilt control.
+		return g_hasAccelerometer && deviceType != DEVICE_TYPE_VR;
+	case SYSPROP_HAS_GYRO:
+		return g_hasGyro && deviceType != DEVICE_TYPE_VR;
 	case SYSPROP_CAN_CREATE_SHORTCUT:
 		return false;  // We can't create shortcuts directly from game code, but we can from the Android UI.
 	case SYSPROP_DISPLAY_HAS_CAMERA_CUTOUT:
@@ -525,6 +568,9 @@ extern "C" void Java_org_ppsspp_ppsspp_PpssppActivity_registerCallbacks(JNIEnv *
 	}
 	Android_StorageSetActivity(newActivity);
 
+	// Only sent when the UI state changes, so an activity recreated in-game wouldn't get it.
+	PushCommand("set_keep_screen_bright", GetUIState() == UISTATE_INGAME ? "on" : "off");
+
 	// An activity that gets recreated (rotation, resize) never unregisters, so this is where we let go
 	// of it. Used to leak the whole activity, once per rotation.
 	if (oldActivity) {
@@ -564,12 +610,19 @@ static std::string QueryConfig(std::string_view query) {
 		INFO_LOG(Log::G3D, "g_Config.screenRotation = %d", g_Config.iScreenRotation);
 		snprintf(temp, sizeof(temp), "%d", g_Config.iScreenRotation);
 		return temp;
-	} else if (query == "immersiveMode") {
-		return g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation()).bImmersiveMode ? "1" : "0";
+	} else if (query == "immersiveModePortrait") {
+		// The caller names the orientation: mid-rotation, g_display still has the old one.
+		return g_Config.GetDisplayLayoutConfig(DeviceOrientation::Portrait).bImmersiveMode ? "1" : "0";
+	} else if (query == "immersiveModeLandscape") {
+		return g_Config.GetDisplayLayoutConfig(DeviceOrientation::Landscape).bImmersiveMode ? "1" : "0";
 	} else if (query == "sustainedPerformanceMode") {
 		return g_Config.bSustainedPerformanceMode ? "1" : "0";
 	} else if (query == "audioMixWithOthers") {
 		return g_Config.bAudioMixWithOthers ? "1" : "0";
+	} else if (query == "externalDisplayOutput") {
+		// Whether the game goes to a second display, see ExternalDisplayPresentation.java. The running backend: the
+		// setting is already the new one while the restart prompt for a change is up.
+		return GetGPUBackend() == GPUBackend::VULKAN && g_Config.iExternalDisplay == (int)ExternalDisplayMode::SHOW_GAME ? "1" : "0";
 	} else {
 		return "";
 	}
@@ -581,6 +634,75 @@ extern "C" jstring Java_org_ppsspp_ppsspp_NativeApp_queryConfig
 	std::string result = QueryConfig(query);
 	jstring jresult = env->NewStringUTF(result.c_str());
 	return jresult;
+}
+
+// False if the config in memory may not be the user's: the ini couldn't be read (say the memory stick is on an
+// SD card that isn't mounted), or NativeInit couldn't reach the memory stick in memstick_dir.txt and fell
+// back to the default one, where an old ppsspp.ini may be lying around.
+static bool HaveUsersConfig() {
+	if (!g_Config.LoadedFromFile() || g_Config.memStickDirectory.empty()) {
+		return false;
+	}
+	const Path memstickDirFile = g_Config.internalDataDirectory / "memstick_dir.txt";
+	if (!File::Exists(memstickDirFile)) {
+		return true;
+	}
+	std::string memstickDir;
+	return File::ReadTextFileToString(memstickDirFile, &memstickDir) && Path(memstickDir) == g_Config.memStickDirectory;
+}
+
+// For ContentUri.manageUriGrants. Anything that stores the URI of a picked file or folder should be listed
+// here, or the grant for it may eventually be released. A grant is kept if it's one of these, or a folder
+// one of these is in. Returns null if we don't have the user's config, since then we don't know what's in use.
+extern "C" jobjectArray Java_org_ppsspp_ppsspp_NativeApp_getReferencedUris(JNIEnv *env, jclass) {
+	if (!HaveUsersConfig()) {
+		return nullptr;
+	}
+	std::vector<std::string> uris = g_recentFiles.GetRecentFiles();
+	uris.push_back(g_Config.memStickDirectory.ToString());
+	uris.push_back(g_Config.currentDirectory.ToString());
+	uris.push_back(g_Config.sRemoteISOSharedDir);
+	uris.insert(uris.end(), g_Config.vPinnedPaths.begin(), g_Config.vPinnedPaths.end());
+	uris.insert(uris.end(), g_Config.vShortcutUris.begin(), g_Config.vShortcutUris.end());
+	uris.push_back(g_Config.sAchievementsUnlockAudioFile);
+	uris.push_back(g_Config.sAchievementsLeaderboardSubmitAudioFile);
+	uris.erase(std::remove_if(uris.begin(), uris.end(), [](const std::string &uri) {
+		return !Android_IsContentUri(uri);
+	}), uris.end());
+
+	jclass stringClass = env->FindClass("java/lang/String");
+	jobjectArray result = env->NewObjectArray((jsize)uris.size(), stringClass, nullptr);
+	for (size_t i = 0; i < uris.size(); i++) {
+		jstring juri = env->NewStringUTF(uris[i].c_str());
+		env->SetObjectArrayElement(result, (jsize)i, juri);
+		env->DeleteLocalRef(juri);
+	}
+	env->DeleteLocalRef(stringClass);
+	return result;
+}
+
+// Only called from PpssppActivity.Initialize, before the render thread runs, so g_Config is ours to change.
+// Returns false if they couldn't be saved, so the Java side keeps them for next time.
+extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_addShortcutUris(JNIEnv *env, jclass, jobjectArray juris) {
+	if (!HaveUsersConfig()) {
+		return false;
+	}
+	const std::vector<std::string> before = g_Config.vShortcutUris;
+	const jsize count = env->GetArrayLength(juris);
+	// Oldest first, so the newest ends up at the front.
+	for (jsize i = 0; i < count; i++) {
+		jstring juri = (jstring)env->GetObjectArrayElement(juris, i);
+		std::string uri = GetJavaString(env, juri);
+		env->DeleteLocalRef(juri);
+		if (Android_IsContentUri(uri) && g_Config.AddShortcutUri(uri)) {
+			INFO_LOG(Log::System, "New home screen shortcut target: %s", uri.c_str());
+		}
+	}
+	// Also when only the order changed, so the ones launched lately aren't the first to go.
+	if (g_Config.vShortcutUris != before) {
+		return g_Config.Save("ShortcutUrisAdded");
+	}
+	return true;
 }
 
 // Need to use raw Android logging before NativeInit.
@@ -625,6 +747,8 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_init
 	g_extFilesDir = externalFilesDir;
 	VulkanSetNativeLibDir(nativeLibDir);
 
+	// init runs again on a graphics restart, and SplitString appends.
+	g_additionalStorageDirs.clear();
 	if (!additionalStorageDirsString.empty()) {
 		SplitString(additionalStorageDirsString, ':', g_additionalStorageDirs);
 		for (auto &str : g_additionalStorageDirs) {
@@ -691,6 +815,14 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_init
 
 	bFirstResume = true;
 
+	// Before the graphics context: Vulkan has to know what OpenXR needs from its instance and device,
+	// and VulkanMayBeAvailable whether the runtime takes a Vulkan session at all.
+	if (IsVREnabled()) {
+		Version gitVer(PPSSPP_GIT_VERSION);
+		InitVROnAndroid(gJvm, ppssppActivity, systemName.c_str(), gitVer.ToInteger(), "PPSSPP");
+		SetVRCallbacks(NativeAxis, NativeKey, NativeTouch);
+	}
+
 	// In debug mode, don't allow creating software Vulkan devices (reject by VulkanMaybeAvailable).
 	// Needed for #16931.
 #ifdef NDEBUG
@@ -717,12 +849,21 @@ retry:
 		GraphicsContext *ctx = new VulkanGraphicsContext();
 		std::string errorMessage;
 		if (!ctx->InitAPI(nullptr, &g_Config.sVulkanDevice, &errorMessage)) {
+			delete ctx;
+			// Only fall back to OpenGL when the system's driver doesn't work either.
+			if (VulkanDisableCustomDriver()) {
+				ERROR_LOG(Log::System, "Failed to initialize Vulkan with a custom driver, retrying with the system's: %s", errorMessage.c_str());
+				goto retry;
+			}
 			ERROR_LOG(Log::System, "Failed to initialize Vulkan, switching to OpenGL: %s", errorMessage.c_str());
 			g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
 			SetGPUBackend(GPUBackend::OPENGL);
-			delete ctx;
 			goto retry;
 		}
+		((VulkanContext *)ctx->GetAPIContext())->SetCbGetDrawSize([]() {
+			const uint64_t size = g_surfaceSize;
+			return VkExtent2D{ (uint32_t)(size >> 32), (uint32_t)size };
+		});
 		graphicsContext = ctx;
 		// Now, we wait until we get a surface to continue initializing Vulkan.
 		break;
@@ -733,10 +874,12 @@ retry:
 		goto retry;
 	}
 
-	if (IsVREnabled()) {
-		Version gitVer(PPSSPP_GIT_VERSION);
-		InitVROnAndroid(gJvm, ppssppActivity, systemName.c_str(), gitVer.ToInteger(), "PPSSPP");
-		SetVRCallbacks(NativeAxis, NativeKey, NativeTouch);
+	// Here rather than where the driver failed, which can be before the translations are loaded.
+	const std::string failedDriver = VulkanTakeFailedCustomDriver();
+	if (!failedDriver.empty()) {
+		auto gr = GetI18NCategory(I18NCat::GRAPHICS);
+		g_OSD.Show(OSDType::MESSAGE_ERROR, gr->T("The custom Vulkan driver failed to load. Switching back to default."), failedDriver, 10.0f);
+		g_Config.Save("CustomDriverFailed");
 	}
 }
 
@@ -776,14 +919,17 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioInit(JNIEnv *, jclass) {
 	if (!g_audioState) {
 		g_audioState = AndroidAudio_Init(&NativeMix, framesPerBuffer, sampleRate);
 	} else {
-		ERROR_LOG(Log::Audio, "Audio state already initialized");
+		// A new activity while the native side kept running. The state is only shut down with it.
+		INFO_LOG(Log::Audio, "Audio state already initialized, keeping it");
 	}
 }
 
 extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioShutdown(JNIEnv *, jclass) {
 	if (g_audioState) {
-		AndroidAudio_Shutdown(g_audioState);
-		g_audioState = nullptr;
+		// It refuses while a stream is open, and the stream's callback still needs the state then.
+		if (AndroidAudio_Shutdown(g_audioState)) {
+			g_audioState = nullptr;
+		}
 	} else {
 		ERROR_LOG(Log::Audio, "Audio state already shutdown!");
 	}
@@ -837,6 +983,11 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_shutdown(JNIEnv *, jclass) {
 			INFO_LOG(Log::G3D, "Not shutting down renderer - not initialized");
 		}
 
+		// The instance belongs to this activity. A restart (recreate) creates a new one in this process.
+		if (IsVREnabled()) {
+			ShutdownVR();
+		}
+
 		NativeShutdown();
 		g_VFS.Clear();
 	}
@@ -859,8 +1010,12 @@ struct PendingResize {
 };
 static std::mutex g_pendingResizeLock;
 static std::optional<PendingResize> g_pendingResize;
+// Set when a resize was applied while nothing was drawing. NativeInitGraphics drops the notification
+// that ApplyResize sent, so the render loop sends it again once the graphics are up.
+static std::atomic<bool> g_resizedWhileDown;
 
-static void ApplyResize(const PendingResize &resize) {
+// Returns true if it notified the app of a change.
+static bool ApplyResize(const PendingResize &resize) {
 	const int old_w = g_display.pixel_xres;
 	const int old_h = g_display.pixel_yres;
 	const int old_dp_w = g_display.dp_xres;
@@ -875,9 +1030,10 @@ static void ApplyResize(const PendingResize &resize) {
 		INFO_LOG(Log::G3D, "%s detected (previously %dx%d px, %dx%d dp) - calling NativeResized()",
 			new_size ? "Size change" : "Rotation change", old_w, old_h, old_dp_w, old_dp_h);
 		NativeResized();
-	} else {
-		INFO_LOG(Log::G3D, "ApplyResize: Size didn't change.");
+		return true;
 	}
+	INFO_LOG(Log::G3D, "ApplyResize: Size didn't change.");
+	return false;
 }
 
 // On the render thread, before each frame.
@@ -892,6 +1048,58 @@ static void ApplyPendingResize() {
 	}
 }
 
+extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDeviceName(JNIEnv *env, jclass, jstring jname) {
+	std::string name = jname ? GetJavaString(env, jname) : "";
+	std::lock_guard<std::mutex> guard(g_deviceNameLock);
+	g_deviceName = name;
+}
+
+// Secondary outputs (a TV on HDMI, for one). The surface's window is kept until the output is removed.
+static std::mutex g_outputWindowsLock;
+static std::map<int, ANativeWindow *> g_outputWindows;
+
+extern "C" jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_addOutput(JNIEnv *env, jclass, jobject surface, jint width, jint height) {
+	ANativeWindow *wnd = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+	if (!wnd) {
+		ERROR_LOG(Log::G3D, "addOutput: no window for the surface");
+		return 0;
+	}
+	Draw::SwapchainDesc desc{};
+	desc.winsys = WINDOWSYSTEM_ANDROID;
+	desc.data1 = wnd;
+	desc.width = width;
+	desc.height = height;
+	desc.tag = "ExternalDisplay";
+	const int id = Native_AddOutput(OutputRole::Game, desc);
+	INFO_LOG(Log::G3D, "addOutput: %dx%d, output %d", width, height, id);
+	std::lock_guard<std::mutex> guard(g_outputWindowsLock);
+	g_outputWindows[id] = wnd;
+	return id;
+}
+
+extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_resizeOutput(JNIEnv *, jclass, jint id, jint width, jint height) {
+	INFO_LOG(Log::G3D, "resizeOutput: output %d, %dx%d", id, width, height);
+	Native_ResizeOutput(id, width, height);
+}
+
+// Returns once the render thread is done with the surface, as surfaceDestroyed requires.
+extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_removeOutput(JNIEnv *, jclass, jint id) {
+	INFO_LOG(Log::G3D, "removeOutput: output %d", id);
+	Native_RemoveOutputAndWait(id);
+	ANativeWindow *wnd = nullptr;
+	{
+		std::lock_guard<std::mutex> guard(g_outputWindowsLock);
+		auto iter = g_outputWindows.find(id);
+		if (iter != g_outputWindows.end()) {
+			wnd = iter->second;
+			g_outputWindows.erase(iter);
+		}
+	}
+	if (wnd) {
+		ANativeWindow_release(wnd);
+	}
+}
+
 extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_backbufferResize(JNIEnv *, jclass, jint pixel_xres, jint pixel_yres, jint rotation) {
 	INFO_LOG(Log::System, "NativeApp.backbufferResize(%d x %d, rotation %d)", pixel_xres, pixel_yres, rotation);
 
@@ -900,6 +1108,8 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_backbufferResize(JNIEnv
 	static int lastRotation = -1;
 	const bool rotated = lastRotation != -1 && rotation != lastRotation;
 	lastRotation = rotation;
+
+	g_surfaceSize = ((uint64_t)(uint32_t)pixel_xres << 32) | (uint32_t)pixel_yres;
 
 	// pixel_*res is the backbuffer resolution.
 	if (IsVREnabled()) {
@@ -931,7 +1141,9 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_backbufferResize(JNIEnv
 	} else {
 		// Nothing is drawing, so nothing reads g_display. runRenderLoop is on this thread, so that can't change under us.
 		g_pendingResize.reset();
-		ApplyResize(resize);
+		if (ApplyResize(resize)) {
+			g_resizedWhileDown = true;
+		}
 	}
 }
 
@@ -948,6 +1160,9 @@ void System_Notify(SystemNotification notification) {
 		break;
 	case SystemNotification::SUSTAINED_PERF_CHANGE:
 		PushCommand("sustainedPerfMode", "");
+		break;
+	case SystemNotification::EXTERNAL_DISPLAY_CHANGED:
+		PushCommand("externalDisplay", "");
 		break;
 	case SystemNotification::TEST_JAVA_EXCEPTION:
 		PushCommand("testException", "This is a test exception");
@@ -1001,6 +1216,10 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 		}
 		return true;
 	}
+	case SystemRequestType::BROWSE_FOR_FILE_SAVE:
+		// The type isn't passed on, the picker keeps the suggested name's extension.
+		PushCommand("browse_file_save", StringFromFormat("%d:@:%s", requestId, param2.c_str()), requestId);
+		return true;
 	case SystemRequestType::BROWSE_FOR_FOLDER:
 		PushCommand("browse_folder", StringFromFormat("%d", requestId), requestId);
 		return true;
@@ -1015,12 +1234,17 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 		PushCommand("infrared_command", param1);
 		return true;
 	case SystemRequestType::MICROPHONE_COMMAND:
-		// From the CPU thread. Starting and stopping go through Java, which asks for permission.
+		// From the CPU thread. Starting goes through Java, which asks for permission.
 		if (param1 == "pollRecording") {
 			AndroidAudio_Recording_Poll();
 			return true;
 		} else if (param1 == "deviceChanged") {
 			// There's no device choice on Android.
+			return true;
+		} else if (param1 == "stopRecording") {
+			// Needs no permission, so no need for Java. A command could be dropped between activities,
+			// and the next activity's resume would then start the mic again.
+			AndroidAudio_Recording_Stop(g_audioState);
 			return true;
 		}
 		if (startsWith(param1, "startRecording:")) {
@@ -1035,6 +1259,9 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 	case SystemRequestType::SHARE_FILE:
 		// The MIME type first, as a path could contain the separator.
 		PushCommand("share_file", param2 + ":@:" + param1);
+		return true;
+	case SystemRequestType::SET_SOFT_KEYBOARD_FORCED:
+		PushCommand("forceKeyboard", !param3 ? "off" : (param4 ? "persist" : "on"));
 		return true;
 	case SystemRequestType::SET_KEEP_SCREEN_BRIGHT:
 		PushCommand("set_keep_screen_bright", param3 ? "on" : "off");
@@ -1183,8 +1410,9 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_mouse(
 		last_y = y;
 	}
 
-	x *= g_display.dpi_scale_x;
-	y *= g_display.dpi_scale_y;
+	// The same view-to-backbuffer scaling as touch.
+	x *= display_scale_x * g_display.dpi_scale_x;
+	y *= display_scale_y * g_display.dpi_scale_y;
 
 	if (button == 0) {
 		// It's a pure mouse move.
@@ -1213,10 +1441,13 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_mouse(
 	if (button) {
 		KeyInput keyInput{};
 		keyInput.deviceId = DEVICE_ID_MOUSE;
+		// MotionEvent.BUTTON_* bits, from getActionButton().
 		switch (button) {
 		case 1: keyInput.keyCode = NKCODE_EXT_MOUSEBUTTON_1; break;
 		case 2: keyInput.keyCode = NKCODE_EXT_MOUSEBUTTON_2; break;
-		case 3: keyInput.keyCode = NKCODE_EXT_MOUSEBUTTON_3; break;
+		case 4: keyInput.keyCode = NKCODE_EXT_MOUSEBUTTON_3; break;
+		case 8: keyInput.keyCode = NKCODE_EXT_MOUSEBUTTON_4; break;
+		case 16: keyInput.keyCode = NKCODE_EXT_MOUSEBUTTON_5; break;
 		default: WARN_LOG(Log::System, "Unexpected mouse button %d", button);
 		}
 		keyInput.flags = action == 1 ? KeyInputFlags::DOWN : KeyInputFlags::UP;
@@ -1231,9 +1462,15 @@ extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_mouseWheelEvent(
 	if (!renderer_inited)
 		return false;
 	// TODO: Mousewheel should probably be an axis instead.
-	int wheelDelta = y * 30.0f;
-	if (wheelDelta > 500) wheelDelta = 500;
-	if (wheelDelta < -500) wheelDelta = -500;
+	// AXIS_VSCROLL is in notches.
+	const int maxDelta = 16 * WHEEL_DELTA_PER_NOTCH;
+	int wheelDelta = y * (float)WHEEL_DELTA_PER_NOTCH;
+	if (wheelDelta > maxDelta) wheelDelta = maxDelta;
+	if (wheelDelta < -maxDelta) wheelDelta = -maxDelta;
+	if (wheelDelta == 0) {
+		// Horizontal scrolling, or less than a notch's worth.
+		return false;
+	}
 
 	KeyInput key;
 	key.deviceId = DEVICE_ID_MOUSE;
@@ -1263,6 +1500,12 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_accelerometer(JNIEnv *,
 	NativeAccelerometer(x, y, z);
 }
 
+extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_gyroscope(JNIEnv *, jclass, float x, float y, float z, jlong timestampNs) {
+	if (!renderer_inited)
+		return;
+	NativeGyroscope(x, y, z, (double)timestampNs * 1e-9);
+}
+
 extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_sendMessageFromJava(JNIEnv *env, jclass, jstring jmessage, jstring jparam) {
 	std::string msg = GetJavaString(env, jmessage);
 	std::string prm = GetJavaString(env, jparam);
@@ -1278,18 +1521,30 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_sendMessageFromJava(JNI
 	} else if (msg == "permission_granted") {
 		SetPermissionStatusFromJava(prm, PERMISSION_STATUS_GRANTED);
 		System_PostUIMessage(UIMessage::PERMISSION_GRANTED, prm);
+	} else if (msg == "softKeyboardHidden") {
+		System_PostUIMessage(UIMessage::SOFT_KEYBOARD_HIDDEN);
 	} else if (msg == "sustained_perf_supported") {
 		sustainedPerfSupported = true;
 	} else if (msg == "safe_insets") {
 		// INFO_LOG(Log::System, "Got insets: %s", prm.c_str());
 		// We don't bother with supporting exact rectangular regions. Safe insets are good enough.
-		int left, right, top, bottom, cutout;
-		if (5 == sscanf(prm.c_str(), "%d:%d:%d:%d:%d", &left, &right, &top, &bottom, &cutout)) {
+		int left, right, top, bottom, cutout, navLeft, navRight, navTop, navBottom;
+		if (9 == sscanf(prm.c_str(), "%d:%d:%d:%d:%d:%d:%d:%d:%d", &left, &right, &top, &bottom, &cutout, &navLeft, &navRight, &navTop, &navBottom)) {
 			g_safeInsetLeft = (float)left;
 			g_safeInsetRight = (float)right;
 			g_safeInsetTop = (float)top;
 			g_safeInsetBottom = (float)bottom;
 			g_hasCameraCutout = cutout != 0;
+			g_navBarInsetLeft = (float)navLeft;
+			g_navBarInsetRight = (float)navRight;
+			g_navBarInsetTop = (float)navTop;
+			g_navBarInsetBottom = (float)navBottom;
+		}
+	} else if (msg == "sensors") {
+		int accelerometer, gyro;
+		if (2 == sscanf(prm.c_str(), "%d:%d", &accelerometer, &gyro)) {
+			g_hasAccelerometer = accelerometer != 0;
+			g_hasGyro = gyro != 0;
 		}
 	} else if (msg == "inputDeviceConnectedID") {
 		nextInputDeviceID = (InputDeviceID)parseLong(prm);
@@ -1323,6 +1578,16 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_sendMessageFromJava(JNI
 		CommandLineOptions options;
 		if (options.Parse((int)args.size(), args.data()) == CommandLineParseResult::Error) {
 			WARN_LOG(Log::System, "shortcutParam: Failed to parse '%s'", prm.c_str());
+		}
+		if (options.bootFilenames.empty() && options.bootVSH.value_or(false)) {
+			// An XMB shortcut.
+			const Path vshmain = GetVSHBootPath();
+			if (vshmain.empty()) {
+				System_PostUIMessage(UIMessage::SHOW_FIRMWARE_SCREEN);
+			} else {
+				System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, vshmain.ToString());
+			}
+			return;
 		}
 		if (options.bootFilenames.empty()) {
 			INFO_LOG(Log::System, "shortcutParam: Nothing to boot in there, ignoring (options only apply at startup)");
@@ -1602,10 +1867,16 @@ static void RenderLoopThread(ANativeWindow *wnd, GraphicsContext *graphicsContex
 	}
 
 	renderer_inited = true;
-	const auto frame = [](GraphicsContext *graphicsContext) {
+	// The frame callback runs on the emu thread, which with OpenGL isn't this one.
+	PerformanceHintSession perfHint;
+	const auto frame = [&perfHint](GraphicsContext *graphicsContext) {
+		if (g_resizedWhileDown.exchange(false)) {
+			NativeResized();
+		}
 		ApplyPendingResize();
 		NativeFrame(graphicsContext);
 		ProcessFrameCommands();
+		perfHint.ReportFrame();
 		return !exitRenderLoop;
 	};
 	// Both backends share one lifecycle now, which is the point of all this: RunGraphicsLoop picks
@@ -1668,15 +1939,25 @@ Java_org_ppsspp_ppsspp_ShortcutActivity_queryGameInfo(JNIEnv * env, jclass, jobj
 	jobject activityRef = nullptr;
 
 	bool teardownThreadManager = false;
-	// Maybe we should just check ppssppActivity instead.
 	if (!g_threadManager.IsInitialized()) {
 		teardownThreadManager = true;
 		g_threadManager.Init(1, 1);
 		g_logManager.SetOutputsEnabled(LogOutput::Stdio);
 		g_logManager.SetAllLogLevels(LogLevel::LDEBUG);
+		INFO_LOG(Log::System, "No thread manager - initializing one");
+	}
+
+	// The native side can outlive PpssppActivity (backed out of, not exited), which unregisters itself
+	// from storage. Content URIs need an activity, so lend ours. Both of these run on the UI thread, so
+	// one can't register in between.
+	bool hasActivity;
+	{
+		std::lock_guard<std::mutex> guard(g_activityLock);
+		hasActivity = ppssppActivity != nullptr;
+	}
+	if (!hasActivity) {
 		activityRef = env->NewGlobalRef(activity);
 		Android_StorageSetActivity(activityRef);
-		INFO_LOG(Log::System, "No thread manager - initializing one");
 	}
 
 	Path path = Path(GetJavaString(env, jpath));
@@ -1692,18 +1973,25 @@ Java_org_ppsspp_ppsspp_ShortcutActivity_queryGameInfo(JNIEnv * env, jclass, jobj
 		env->SetByteArrayRegion(gameIcon, 0, (jsize)iconData.size(), (const jbyte *)iconData.data());
 	}
 
+	if (activityRef) {
+		Android_StorageSetActivity(nullptr);
+	}
 	if (teardownThreadManager) {
 		g_logManager.SetOutputsEnabled((LogOutput)0);
-		Android_StorageSetActivity(nullptr);
 		g_threadManager.Teardown();
 	}
 
 	// Construct a Java Object[] with two entries: name (String), icon (byte[])
 	jobjectArray result = env->NewObjectArray(2, env->FindClass("java/lang/Object"), nullptr);
 
-	jstring jname = env->NewStringUTF(gameName.c_str());
-	env->SetObjectArrayElement(result, 0, jname);
-	env->DeleteLocalRef(jname);
+	// A null name leaves Java with its fallback, the file name.
+	if (!gameName.empty()) {
+		std::string modifiedName;
+		ConvertUTF8ToJavaModifiedUTF8(&modifiedName, gameName);
+		jstring jname = env->NewStringUTF(modifiedName.c_str());
+		env->SetObjectArrayElement(result, 0, jname);
+		env->DeleteLocalRef(jname);
+	}
 
 	if (gameIcon != nullptr) {
 		env->SetObjectArrayElement(result, 1, gameIcon);

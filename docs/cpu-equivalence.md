@@ -25,7 +25,7 @@ Environment variables:
 |---|---|
 | `PPSSPP_CPUFUZZ_COUNT` | number of cases (default 2000) |
 | `PPSSPP_CPUFUZZ_SEED` | seed of the first case; case i uses seed + i |
-| `PPSSPP_CPUFUZZ_CLASSES` | weighted string of `a` (ALU), `i` (immediate), `f` (FPU), `v` (VFPU), `m` (memory), `r` (a run of vdots the IR batches into one `Vec4VfpuMultiDot`); `b` anywhere adds forward conditional branches |
+| `PPSSPP_CPUFUZZ_CLASSES` | weighted string of `a` (ALU), `i` (immediate), `f` (FPU), `v` (VFPU), `m` (memory), `r` (a run of vdots the IR batches into one `Vec4VfpuMultiDot`); `b` anywhere adds forward conditional branches; `d` adds those, `j`/`jal`, the likely links and the FPU and VFPU branches, sometimes in each other's delay slots |
 | `PPSSPP_CPUFUZZ_CODE` | comma-separated hex instructions to run instead of the generated code |
 | `PPSSPP_CPUFUZZ_CODE_SEED` | apply `PPSSPP_CPUFUZZ_CODE` to this seed only |
 | `PPSSPP_CPUFUZZ_SKIP` | cores to skip, by digit: 1 IR interpreter, 2 JIT |
@@ -33,7 +33,7 @@ Environment variables:
 | `PPSSPP_CPUFUZZ_VERBOSE` | print every case before running it, to find one that crashes |
 | `PPSSPP_CPUFUZZ_DUMP` | write every core's end state of every case to a file |
 | `PPSSPP_CPUFUZZ_STRICT` | fail on any difference, not only on a crash |
-| `PPSSPP_CPUFUZZ_OPS` | comma-separated instruction name prefixes to generate only; `dot` is the dot products and the prefix ops |
+| `PPSSPP_CPUFUZZ_OPS` | comma-separated instruction name prefixes to generate only; `dot` is the dot products and the prefix ops. The names are those in `MIPSTables.cpp` (`v(h)tfm`, not `vtfm`), and a prefix that matches nothing fails the test |
 | `PPSSPP_CPUFUZZ_HOSTEXT` | `+` or `-`: turn the JIT's optional host extensions on or off (RISC-V Zba/Zbb/Zbs/Zcb/Zfa/Zfh/Zicond, and V with `-`, LoongArch LSX/LASX); the `VFPUDotJit` test follows it too |
 | `PPSSPP_CPUFUZZ_BLOCKS` | print the IR and host code of every block the JITs ran, after each case |
 | `PPSSPP_CPUFUZZ_UNKNOWNPREFIX` | compile as after a block left a prefix uneaten |
@@ -126,6 +126,9 @@ IR-based (the "IR JIT" and "native IR backend" entries).
 - The IR frontend continues past conditional branches, so a block can now leave with a prefix
   pending at a mid-block exit. It doesn't continue then, as only the end of a block checks that.
 - Hardware answers 1, 2 (host agreement), 5, 7 (the interpreter and `vcmov`), 8, 9 and 10 below.
+- Branches and jumps in delay slots, which neither core ran as the hardware does
+  (`tests/cpu/delayslot/branch`). The IR frontend now leaves such a pair to the interpreter
+  (`CompileBranchPair()`, the `BranchPair` pseudo-op), so the cores share one implementation.
 
 Timing, which decides when interrupts, thread switches and other events happen, so a difference
 sends a game down a different path on each core:
@@ -335,5 +338,5 @@ Against the other hosts:
 
 ## Unrelated
 
-In headless, `-r` is both the IR interpreter and `--root`, and `--root` wins: it takes the next
-argument as a directory. Use `--cpu=ir`.
+Headless used to take `-r` for the IR interpreter, but `--root` (whose short form is `-r`) won and took
+the next argument as a directory. The short cpu core flags are gone now; use `--cpu=ir`.

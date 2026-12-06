@@ -1,4 +1,8 @@
+#ifdef __SWITCH2__
+#include "Common/CodeBlock.h"
+#endif
 #include "ppsspp_config.h"
+#include "libretro/LibretroVR.h"
 #include <array>
 #include <cstring>
 #include <cassert>
@@ -7,6 +11,16 @@
 #include <vector>
 #include <cstdlib>
 #include <mutex>
+
+// Puts the exact compiler version in the build log, to see what libretro's buildbot runs. Clang reports
+// this pragma as a warning, so only MSVC and GCC.
+#define LIBRETRO_STRINGIFY2(x) #x
+#define LIBRETRO_STRINGIFY(x) LIBRETRO_STRINGIFY2(x)
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma message("Compiler: MSVC " LIBRETRO_STRINGIFY(_MSC_FULL_VER) ", _MSVC_LANG " LIBRETRO_STRINGIFY(_MSVC_LANG))
+#elif defined(__GNUC__) && !defined(__clang__)
+#pragma message("Compiler: GCC " __VERSION__ ", __cplusplus " LIBRETRO_STRINGIFY(__cplusplus))
+#endif
 
 #include "Common/CPUDetect.h"
 #include "Common/Log.h"
@@ -34,6 +48,7 @@
 #include "Core/HLE/__sceAudio.h"
 #include "Core/HW/MemoryStick.h"
 #include "Core/MemMap.h"
+#include "Core/SaveState.h"
 #include "Core/System.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/Display.h"
@@ -509,6 +524,8 @@ static void check_dynamic_variables(CoreParameter &coreParam) {
    }
 }
 
+extern int DefaultDepthRaster();
+
 static void check_variables(CoreParameter &coreParam)
 {
    check_dynamic_variables(coreParam);
@@ -520,6 +537,17 @@ static void check_variables(CoreParameter &coreParam)
    int iTexScalingLevel_prev;
    int iMultiSampleLevel_prev;
    bool bDisplayCropTo16x9_prev;
+
+   var.key = "ppsspp_vr_mode";
+   VRMode vrMode = VRMode::Off;
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+      if (!strcmp(var.value, "Stereoscopic")) {
+         vrMode = VRMode::Stereoscopic;
+      } else if (!strcmp(var.value, "Immersive")) {
+         vrMode = VRMode::Immersive;
+      }
+   }
+   SetVRMode(vrMode);
 
    var.key = "ppsspp_language";
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
@@ -791,6 +819,23 @@ static void check_variables(CoreParameter &coreParam)
          g_Config.iInflightFrames = 1;
       else if (!strcmp(var.value, "Up to 1"))
          g_Config.iInflightFrames = 2;
+      else if (!strcmp(var.value, "Up to 2"))
+         g_Config.iInflightFrames = 3;
+   }
+
+   var.key = "ppsspp_depth_raster";
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+   {
+      if (!strcmp(var.value, "auto"))
+         g_Config.iDepthRasterMode = (int)DepthRasterMode::DEFAULT;
+      else if (!strcmp(var.value, "low"))
+         g_Config.iDepthRasterMode = (int)DepthRasterMode::LOW_QUALITY;
+      else if (!strcmp(var.value, "off"))
+         g_Config.iDepthRasterMode = (int)DepthRasterMode::OFF;
+      else if (!strcmp(var.value, "always_on"))
+         g_Config.iDepthRasterMode = (int)DepthRasterMode::FORCE_ON;
+      else
+         g_Config.iDepthRasterMode = DefaultDepthRaster();
    }
 
    var.key = "ppsspp_skip_buffer_effects";
@@ -1153,6 +1198,9 @@ static const struct retro_controller_info ports[] =
    { NULL, 0 }
 };
 
+// RetroLogCallback's handle, so retro_deinit() can remove it
+static int log_callback_handle = -1;
+
 void retro_init(void)
 {
    TimeInit();
@@ -1170,9 +1218,8 @@ void retro_init(void)
       // log always shows up in the debugger's Output window when debugging the core in-process with
       // RetroArch, regardless of where RetroArch itself routes the ExternalCallback log messages.
       g_logManager.EnableOutput(LogOutput::DebugString);
-      // AddExternalLogCallback() enables LogOutput::ExternalCallback itself. Never removed - this
-      // callback lives as long as the core does.
-      g_logManager.AddExternalLogCallback(&RetroLogCallback, (void *)log_cb);
+      // AddExternalLogCallback() enables LogOutput::ExternalCallback itself. Removed in retro_deinit().
+      log_callback_handle = g_logManager.AddExternalLogCallback(&RetroLogCallback, (void *)log_cb);
    }
 
    VsyncSwapIntervalReset();
@@ -1202,6 +1249,8 @@ void retro_init(void)
    if (environ_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL))
       libretro_supports_bitmasks = true;
 
+   // Builds the pointer to setting lookup, which sceReg's registry mapping uses.
+   g_Config.Init();
    g_Config.Load("", "");
    g_Config.iInternalResolution = 0;
 
@@ -1277,6 +1326,8 @@ void retro_init(void)
 void retro_deinit(void)
 {
    g_threadManager.Teardown();
+   g_logManager.RemoveExternalLogCallback(log_callback_handle);
+   log_callback_handle = -1;
    g_logManager.Shutdown();
    log_cb = NULL;
 
@@ -1323,6 +1374,15 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
    PSP_CoreParameter().pixelWidth  = PSP_CoreParameter().renderWidth  = info->geometry.base_width;
    PSP_CoreParameter().pixelHeight = PSP_CoreParameter().renderHeight = info->geometry.base_height;
 
+	if (ctx && ctx->GetGPUCore() == GPUCORE_VULKAN) {
+		// Reserve room for both eyes so changing VR mode needs no context reset.
+		info->geometry.max_width *= 2;
+		if (VRActive()) {
+			info->geometry.base_width *= 2;
+			info->geometry.aspect_ratio *= 2.0f;
+		}
+	}
+
    // The frame is smaller than the backbuffer then, so this goes after setting pixelWidth/Height.
    if (presentedDSStretch != DSStretch::Off)
    {
@@ -1335,6 +1395,10 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
 
 void Libretro::GetFrameSize(unsigned *width, unsigned *height)
 {
+	if (VRActive()) {
+		*width *= 2;
+		return;
+	}
    DSStretch stretch = DSStretch::Off;
    if (gpu && PSP_CoreParameter().gpuCore == GPUCORE_SOFTWARE)
       stretch = static_cast<SoftGPU *>(gpu)->PresentedDarkStalkersNative();
@@ -1395,7 +1459,7 @@ namespace Libretro {
       // gotta do the backbuffer bind somewhere.
       using namespace Draw;
       if (draw) {
-         draw->BindFramebufferAsRenderTarget(nullptr, {RPAction::CLEAR, RPAction::CLEAR, RPAction::CLEAR}, "BackBuffer");
+         draw->BindFramebufferAsRenderTarget(draw->GetPrimarySwapchain(), {RPAction::CLEAR, RPAction::CLEAR, RPAction::CLEAR}, "BackBuffer");
       }
 
       if (gpu && draw) {
@@ -1563,6 +1627,11 @@ bool retro_load_game(const struct retro_game_info *game) {
    // set cpuCore from libretro setting variable
    coreParam.cpuCore         =  (CPUCore)g_Config.iCpuCore;
    coreParam.bUseVertexDecoderJit = System_GetPropertyBool(SYSPROP_CAN_JIT);
+#if PPSSPP_PLATFORM(SWITCH)
+   // Only use the vertex decoder JIT together with the CPU JIT.
+   if (coreParam.cpuCore != CPUCore::JIT)
+      coreParam.bUseVertexDecoderJit = false;
+#endif
 
    g_pendingBoot = true;
 
@@ -1603,10 +1672,13 @@ void retro_unload_game(void) {
       Libretro::EmuThreadStop();
    }
 
-	Libretro::FinishPendingBoot();
-	// A failed boot has already shut down.
-	if (PollBootState() != BootState::Off)
-		PSP_Shutdown(true);
+	{
+		ScopedContextLock contextLock;
+		Libretro::FinishPendingBoot();
+		// A failed boot has already shut down.
+		if (PollBootState() != BootState::Off)
+			PSP_Shutdown(true);
+	}
 	g_VFS.Clear();
 
 	delete ctx;
@@ -1621,6 +1693,7 @@ void retro_reset(void) {
    if (Libretro::useEmuThread)
       Libretro::EmuThreadStop();
 
+   ScopedContextLock contextLock;
    Libretro::FinishPendingBoot();
    if (PollBootState() != BootState::Off)
       PSP_Shutdown(true);
@@ -1725,6 +1798,16 @@ static void retro_input(void) {
 
 // Called every frame by retroarch.
 void retro_run(void) {
+   // Hold the graphics context for the frame. SwapBuffers lets go of it before handing the frame over.
+   ctx->BeginFrameAccess();
+   struct FrameAccessEnd {
+      ~FrameAccessEnd() {
+         if (ctx) {
+            ctx->EndFrameAccess();
+         }
+      }
+   } frameAccessEnd;
+
    if (g_pendingBoot) {
       BootState state = PSP_InitUpdate(&g_bootErrorString);
       switch (state) {
@@ -1782,6 +1865,11 @@ void retro_run(void) {
    // Process input.
    retro_input();
 
+   // The shared VR renderer's camera state is consumed by the emulation thread.
+   if (useEmuThread && (Libretro::VRRequested() || Libretro::VRActive()))
+      EmuThreadPause();
+   Libretro::UpdateVR();
+
    // Handle thread pumping.
    if (useEmuThread) {
       // Also resumes from PAUSED, so a retro_serialize_size() without a
@@ -1808,19 +1896,12 @@ unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t num) { return false; }
 
-namespace SaveState
-{
-   struct SaveStart
-   {
-      void DoState(PointerWrap &p);
-   };
-} // namespace SaveState
-
 size_t retro_serialize_size(void)
 {
    if (!gpu) // The HW renderer isn't ready on first pass.
       return 134217728; // 128MB ought to be enough for anybody.
 
+   ScopedContextLock contextLock;
    SaveState::SaveStart state;
    // TODO: Libretro API extension to use the savestate queue
    if (useEmuThread)
@@ -1839,6 +1920,7 @@ bool retro_serialize(void *data, size_t size) {
       EmuThreadPause(); // Does nothing if already paused
    }
 
+   ScopedContextLock contextLock;
    SaveState::SaveStart state;
    // The buffer was sized by an earlier retro_serialize_size(); the state
    // may have grown since, so never write past 'size'.
@@ -1873,6 +1955,7 @@ bool retro_unserialize(const void *data, size_t size) {
    if (useEmuThread)
       EmuThreadPause(); // Does nothing if already paused
 
+   ScopedContextLock contextLock;
    std::string errorString;
    SaveState::SaveStart state;
    bool retVal = CChunkFileReader::LoadPtr((u8 *)data, size, state, &errorString)
@@ -1997,6 +2080,8 @@ void retro_cheat_set(unsigned index, bool enabled, const char *code) {
 
 int64_t System_GetPropertyInt(SystemProperty prop) {
    switch (prop) {
+      case SYSPROP_DEVICE_TYPE:
+         return Libretro::VRRequested() && g_Config.iGPUBackend == (int)GPUBackend::VULKAN ? DEVICE_TYPE_VR : DEVICE_TYPE_DESKTOP;
       case SYSPROP_AUDIO_SAMPLE_RATE:
          return SAMPLERATE;
 #if PPSSPP_PLATFORM(ANDROID)
@@ -2037,8 +2122,16 @@ bool System_GetPropertyBool(SystemProperty prop) {
 #if PPSSPP_PLATFORM(IOS)
       bool can_jit;
       return (environ_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &can_jit) && can_jit);
+#elif defined(__SWITCH2__)
+      return Switch2JitAvailable();
 #else
       return true;
+#endif
+   case SYSPROP_ENOUGH_RAM_FOR_FULL_ISO:
+#ifdef LIBRETRO_CAN_CACHE_ISO_IN_RAM
+      return true;
+#else
+      return false;
 #endif
    default:
       return false;

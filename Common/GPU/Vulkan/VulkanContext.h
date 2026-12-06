@@ -185,6 +185,8 @@ public:
 		int app_ver;
 		VulkanInitFlags flags;
 		std::string customDriver;
+		// Required on top of our own, by OpenXR for example.
+		std::vector<std::string> extraInstanceExtensions;
 	};
 
 	VkResult CreateInstance(const CreateInfo &info);
@@ -236,6 +238,8 @@ public:
 	// The extents will be automatically determined.
 	VkResult InitSurface(WindowSystem winsys, void *data1, void *data2);
 	VkResult ReinitSurface();
+	// Creates a surface for a window, like InitSurface does for the main one. For additional swapchains.
+	VkResult CreateSurface(WindowSystem winsys, void *data1, void *data2, VkSurfaceKHR *surface);
 
 	// If the present mode is not available, will fall back to the first available (which is almost always FIFO).
 	bool InitSwapchain(VkPresentModeKHR desiredPresentMode);
@@ -307,6 +311,7 @@ public:
 		VkPhysicalDevicePushDescriptorPropertiesKHR pushDescriptorProperties;
 		VkPhysicalDeviceExternalMemoryHostPropertiesEXT externalMemoryHostProperties;
 		VkPhysicalDeviceDepthStencilResolveProperties depthStencilResolve;
+		VkDriverId driverID;  // 0 when the device is below Vulkan 1.2.
 	};
 
 	struct AllPhysicalDeviceFeatures {
@@ -426,6 +431,8 @@ public:
 
 	int GetBackbufferWidth() { return (int)(presentation_ ? presentation_->GetExtent().width : swapChainExtent_.width); }
 	int GetBackbufferHeight() { return (int)(presentation_ ? presentation_->GetExtent().height : swapChainExtent_.height); }
+	// More than one means a multiview (stereo) backbuffer pass.
+	int GetBackbufferLayers() const { return presentation_ ? (int)presentation_->GetImageLayers() : 1; }
 
 	void SetProfilerEnabledPtr(bool *enabled) {
 		for (auto &frame : frame_) {
@@ -522,6 +529,7 @@ private:
 	// that we really don't want in everything that uses VulkanContext.
 	void *winsysData1_ = nullptr;
 	void *winsysData2_ = nullptr;
+	// The window's current size in pixels, from the platform. Optional.
 	std::function<VkExtent2D()> cbGetDrawSize_;
 
 	VkInstance instance_ = VK_NULL_HANDLE;

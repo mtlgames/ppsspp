@@ -22,6 +22,7 @@
 #include "zlib.h"
 
 #include "Common/Data/Convert/SmallDataConvert.h"
+#include "Common/Profiler/Profiler.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/Serialize/SerializeMap.h"
@@ -65,13 +66,16 @@
 #include "Core/Debugger/SymbolMap.h"
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceKernelModule.h"
+#include "Core/HLE/SystemCtrl.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelInterrupt.h"
+#include "Core/HLE/PopsBoot.h"
 #include "Core/HLE/sceKernelMemory.h"
 #include "Core/HLE/sceMpeg.h"
 #include "Core/HLE/scePsmf.h"
 #include "Core/HLE/sceAtrac.h"
 #include "Core/HLE/sceIo.h"
+#include "Core/HLE/sceUmd.h"
 #include "Core/HLE/KernelWaitHelpers.h"
 #include "Core/ELF/ParamSFO.h"
 
@@ -152,6 +156,31 @@ static void UnexportFuncSymbol(const FuncSymbolExport &func);
 // Chinese-patch loaders (see sctrlHENSetStartModuleHandler below).
 static u32 g_startModuleHandler = 0;
 
+// LoadCore's control block, for sceKernelQueryLoadCoreCB. Made on first use.
+static u32 g_loadCoreCB = 0;
+
+// Import hooking done by custom firmware modules (ARK-4's vshctrl) through SystemCtrlForKernel.
+// Import stubs a CFW rewrote with sctrlHookImportByNID, and the first word it wrote: relinking
+// imports (another module loading, a savestate) must leave those alone, but not a new module that
+// has since been loaded over the same memory.
+static std::map<u32, u32> g_hookedImportStubs;
+// sctrlHENPatchSyscall's redirects of a function's user-mode imports, as stubAddr = the new target.
+static std::vector<FuncSymbolImport> g_syscallRedirects;
+// Callable stubs handed out by sctrlHENFindFunction for HLE functions, which have no address of
+// their own. stubAddr is the stub.
+static std::vector<FuncSymbolImport> g_hleFunctionStubs;
+// HLE functions a CFW hijacked (sctrlHENHijackFunction on one of those stubs), which on the PSP
+// patches the function itself: every import of it, kernel or user, goes to stubAddr.
+static std::vector<FuncSymbolImport> g_hijackRedirects;
+// The main module's thread, until a start-module handler is registered (or the next LoadExec).
+static SceUID g_mainModuleThread;
+static SceUID g_mainModuleThreadModule;
+// Where it starts, before a trampoline for a start-module handler went in front.
+static u32 g_mainModuleEntry;
+// ARK's FLASH0.ARK (see FindArkFlash0Entry), read once per boot rather than reopened for every module load.
+static std::vector<u8> g_arkFlash0;
+static bool g_arkFlash0Read = false;
+
 static bool KernelImportModuleFuncs(PSPModule *module, u32 *firstImportStubAddr, bool reimporting = false);
 
 // by QueryModuleInfo
@@ -215,7 +244,9 @@ PSPModule::~PSPModule() {
 		}
 
 		// If it's either below user memory, or using a high kernel bit, it's in kernel.
-		if (memoryBlockAddr < PSP_GetUserMemoryBase() || memoryBlockAddr > PSP_GetUserMemoryEnd()) {
+		if (BlockAllocator *alloc = BlockAllocatorFromAddr(memoryBlockAddr); alloc == &volatileMemory) {
+			volatileMemory.Free(memoryBlockAddr);
+		} else if (memoryBlockAddr < PSP_GetUserMemoryBase() || memoryBlockAddr > PSP_GetUserMemoryEnd()) {
 			kernelMemory.Free(memoryBlockAddr);
 		} else {
 			userMemory.Free(memoryBlockAddr);
@@ -239,7 +270,7 @@ u32 PSPModule::GetMissingErrorCode() {
 }
 
 void PSPModule::DoState(PointerWrap &p) {
-	auto s = p.Section("Module", 1, 6);
+	auto s = p.Section("Module", 1, 7);
 	if (!s)
 		return;
 
@@ -284,6 +315,14 @@ void PSPModule::DoState(PointerWrap &p) {
 
 	if (s >= 5) {
 		Do(p, modulePtr.ptr);
+	}
+	if (s >= 7) {
+		// LoadExec's thread waits for plugins (and VSH modules) to start, with no timeout.
+		Do(p, pluginWaitingThread);
+		Do(p, startingPlugins);
+	} else if (p.mode == p.MODE_READ) {
+		pluginWaitingThread = 0;
+		startingPlugins.clear();
 	}
 
 	ModuleWaitingThread mwt = { 0 };
@@ -479,6 +518,9 @@ struct SceKernelLMOption {
 	char creserved[2];
 };
 
+static u32 KernelLoadModuleFromData(const char *name, std::vector<uint8_t> &fileData, u32 flags, const SceKernelLMOption *lmoption, bool *tryLoadExec, const u8 *secureId = nullptr, const u32 *fuseId = nullptr);
+static void InstallHLEFunctionBody(const char *userLibrary, const char *kernelLibrary, u32 nid);
+
 struct SceKernelSMOption {
 	SceSize_le size;
 	SceUID_le mpidstack;
@@ -492,9 +534,87 @@ struct SceKernelSMOption {
 static int actionAfterModule;
 
 static std::set<SceUID> loadedModules;
+
+u32 KernelFindModuleExport(const char *libraryName, u32 nid) {
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (!module) {
+			continue;
+		}
+		for (const FuncSymbolExport &func : module->exportedFuncs) {
+			if (func.nid == nid && !strncmp(func.moduleName, libraryName, KERNELOBJECT_MAX_NAME_LENGTH)) {
+				return func.symAddr;
+			}
+		}
+	}
+	return 0;
+}
+
+u32 KernelFindModuleImport(const char *moduleName, const char *libraryName, u32 nid) {
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (!module || strcmp(module->GetName(), moduleName) != 0) {
+			continue;
+		}
+		for (const FuncSymbolImport &func : module->importedFuncs) {
+			if (func.nid == nid && !strncmp(func.moduleName, libraryName, KERNELOBJECT_MAX_NAME_LENGTH)) {
+				return func.stubAddr;
+			}
+		}
+	}
+	return 0;
+}
+
 // Set once we've seen a PSP_MODULE_VSH_MODE module load (i.e. we're booting the VSH rather
 // than a game), and reset on the next __KernelLoadExec. See ShouldHLEModuleForLoad below.
 static bool g_runningVSH = false;
+// The NAND firmware's sceKernelDevkitVersion, while the XMB runs. 0 until asked for.
+static u32 g_vshDevkitVersion = 0;
+// What the XMB passed as vshmain args when it launched the running game, to hand back on exit.
+// Survives the kernel reset that LoadExec does, so it isn't cleared with the rest of this file's state.
+static std::vector<u8> g_vshmainArgs;
+
+u32 __KernelVSHDevkitVersion() {
+	if (!g_runningVSH) {
+		return 0;
+	}
+	if (g_vshDevkitVersion == 0) {
+		// version.txt's "system:57716@release_660,0x06060010:" line has it as the firmware reports it,
+		// "release:6.61:" in the usual form. 1 if neither, so we don't read it again.
+		g_vshDevkitVersion = 1;
+		std::vector<u8> data;
+		if (pspFileSystem.ReadEntireFile("flash0:/vsh/etc/version.txt", data, true) >= 0) {
+			const std::string text(data.begin(), data.end());
+			std::vector<std::string_view> lines;
+			SplitString(text, '\n', lines);
+			for (std::string_view line : lines) {
+				line = StripSpaces(line);
+				if (startsWith(line, "system:")) {
+					const size_t hex = line.find(",0x");
+					if (hex != std::string_view::npos) {
+						const u32 value = (u32)strtoul(std::string(line.substr(hex + 3, 8)).c_str(), nullptr, 16);
+						if (value > 0x01000000) {
+							g_vshDevkitVersion = value;
+							break;
+						}
+					}
+				} else if (startsWith(line, "release:") && line.size() >= strlen("release:") + 4) {
+					const std::string_view v = line.substr(strlen("release:"));
+					if (v[1] == '.' && isdigit(v[0]) && isdigit(v[2]) && isdigit(v[3])) {
+						g_vshDevkitVersion = ((v[0] - '0') << 24) | ((v[2] - '0') << 16) | ((v[3] - '0') << 8) | 0x10;
+					}
+				}
+			}
+		}
+	}
+	return g_vshDevkitVersion > 1 ? g_vshDevkitVersion : 0;
+}
+
+bool __KernelIsRunningVSH() {
+	return g_runningVSH;
+}
 
 // A sceKernelLoadModule whose caller is waiting for the file to be read. The module is only put
 // in memory when the wait ends - see sceKernelLoadModule.
@@ -534,8 +654,28 @@ static void __KernelModuleInit() {
 	eventModuleLoadDone = CoreTiming::RegisterEvent("LoadModuleDone", &__KernelLoadModuleDone);
 }
 
+// Set for the next load by the savestate code: code the load left as it was.
+static std::vector<std::pair<u32, u32>> g_unchangedCodeOnLoad;
+
+void __KernelModuleSetUnchangedCodeOnLoad(std::vector<std::pair<u32, u32>> unchanged) {
+	g_unchangedCodeOnLoad = std::move(unchanged);
+}
+
+std::vector<std::pair<u32, u32>> __KernelModuleCodeRanges() {
+	std::vector<std::pair<u32, u32>> ranges;
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		const PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		// textEnd is the last instruction.
+		if (module && !module->isFake && module->textStart != 0 && module->textEnd >= module->textStart) {
+			ranges.emplace_back(module->textStart, module->textEnd + 4 - module->textStart);
+		}
+	}
+	return ranges;
+}
+
 void __KernelModuleDoState(PointerWrap &p) {
-	auto s = p.Section("sceKernelModule", 1, 5);
+	auto s = p.Section("sceKernelModule", 1, 8);
 	if (!s)
 		return;
 
@@ -576,6 +716,49 @@ void __KernelModuleDoState(PointerWrap &p) {
 	}
 	CoreTiming::RestoreRegisterEvent(eventModuleLoadDone, "LoadModuleDone", &__KernelLoadModuleDone);
 
+	if (s >= 6) {
+		Do(p, g_vshModulesToStart);
+		Do(p, g_vshModuleStarting);
+	} else if (p.mode == p.MODE_READ) {
+		g_vshModulesToStart.clear();
+		g_vshModuleStarting = 0;
+	}
+
+	if (s >= 7) {
+		Do(p, g_loadCoreCB);
+	} else if (p.mode == p.MODE_READ) {
+		g_loadCoreCB = 0;
+	}
+
+	// Before the imports get relinked below, which needs to know about these.
+	if (s >= 8) {
+		Do(p, g_hookedImportStubs);
+		FuncSymbolImport fsi = { {0} };
+		Do(p, g_syscallRedirects, fsi);
+		Do(p, g_hleFunctionStubs, fsi);
+		for (auto &sym : g_syscallRedirects) {
+			TerminateLoadedCString(p, sym.moduleName);
+		}
+		for (auto &sym : g_hleFunctionStubs) {
+			TerminateLoadedCString(p, sym.moduleName);
+		}
+		Do(p, g_mainModuleThread);
+		Do(p, g_mainModuleThreadModule);
+		Do(p, g_hijackRedirects, fsi);
+		for (auto &sym : g_hijackRedirects) {
+			TerminateLoadedCString(p, sym.moduleName);
+		}
+		Do(p, g_mainModuleEntry);
+	} else if (p.mode == p.MODE_READ) {
+		g_hijackRedirects.clear();
+		g_hookedImportStubs.clear();
+		g_syscallRedirects.clear();
+		g_hleFunctionStubs.clear();
+		g_mainModuleThread = 0;
+		g_mainModuleThreadModule = 0;
+		g_mainModuleEntry = 0;
+	}
+
 	if (p.mode == p.MODE_READ) {
 		u32 error;
 		// We process these late, since they depend on loadedModules for interlinking.
@@ -602,7 +785,9 @@ void __KernelModuleDoState(PointerWrap &p) {
 		}
 		// The functions were found in memory from before the load, where other code may have been
 		// (an overlay module, say.) Hash them from what's there now, so a hook only goes where it matches.
-		MIPSAnalyst::RehashFunctions();
+		// Only what the load may have changed: hashing it all again takes milliseconds.
+		MIPSAnalyst::RehashFunctions(g_unchangedCodeOnLoad);
+		g_unchangedCodeOnLoad.clear();
 		if (g_Config.bFuncReplacements) {
 			MIPSAnalyst::ReplaceFunctions();
 		}
@@ -614,6 +799,18 @@ void __KernelModuleShutdown() {
 	g_pendingModuleLoads.clear();
 	g_vshModulesToStart.clear();
 	g_vshModuleStarting = 0;
+	g_loadCoreCB = 0;
+	g_startModuleHandler = 0;
+	g_vshDevkitVersion = 0;
+	g_arkFlash0.clear();
+	g_arkFlash0Read = false;
+	g_hookedImportStubs.clear();
+	g_syscallRedirects.clear();
+	g_hleFunctionStubs.clear();
+	g_hijackRedirects.clear();
+	g_mainModuleThread = 0;
+	g_mainModuleThreadModule = 0;
+	g_mainModuleEntry = 0;
 	MIPSAnalyst::Reset();
 	HLEPlugins::Unload();
 }
@@ -760,7 +957,7 @@ void ImportVarSymbol(WriteVarSymbolState &state, const VarSymbolImport &var) {
 	}
 
 	// It hasn't been exported yet, but hopefully it will later.
-	INFO_LOG(Log::Loader, "Variable (%s,%08x) unresolved, storing for later resolving", var.moduleName, var.nid);
+	DEBUG_LOG(Log::Loader, "Variable (%s,%08x) unresolved, storing for later resolving", var.moduleName, var.nid);
 }
 
 void ExportVarSymbol(const VarSymbolExport &var) {
@@ -801,7 +998,28 @@ void UnexportVarSymbol(const VarSymbolExport &var) {
 	}
 }
 
+// EXPERIMENT: functions sent to the firmware's utility.prx instead of our HLE.
+bool LLEUtilityEnabled() {
+	return g_Config.bLLEUtilityDialogs;
+}
+
+static bool FuncIsLLEOverride(std::string_view module, u32 nid) {
+	if (!LLEUtilityEnabled() || module != "sceUtility") {
+		return false;
+	}
+	switch (nid) {
+	case 0x67AF3428: case 0x2AD8E239: case 0x95FC253B: case 0x9A1C91D7: case 0x4928BD96:  // MsgDialog
+	case 0x3DFAEBA9: case 0xF6269B82: case 0x4B85C861: case 0xF3F76017:  // Osk
+		return true;
+	default:
+		return false;
+	}
+}
+
 static bool FuncImportIsHLE(std::string_view module, u32 nid) {
+	if (FuncIsLLEOverride(module, nid)) {
+		return false;
+	}
 	// TODO: Take into account whether HLE is enabled for the module.
 	// Also, this needs to be more efficient.
 	if (!ShouldHLEModuleByImportName(module)) {
@@ -811,8 +1029,49 @@ static bool FuncImportIsHLE(std::string_view module, u32 nid) {
 	return GetHLEFunc(module, nid) != nullptr;
 }
 
+// On the PSP, user modules call other modules through the syscall table, which a CFW can patch
+// (sctrlHENPatchSyscall) to send every user-mode caller of a function somewhere else. Kernel
+// modules link directly and are unaffected.
+static bool IsUserModeStub(u32 stubAddr) {
+	const u32 addr = stubAddr & 0x3FFFFFFF;
+	return addr >= PSP_GetUserMemoryBase() && addr < PSP_GetUserMemoryEnd();
+}
+
+static const FuncSymbolImport *FindRedirect(const std::vector<FuncSymbolImport> &redirects, const char *moduleName, u32 nid) {
+	for (const FuncSymbolImport &redirect : redirects) {
+		if (redirect.nid == nid && !strncmp(redirect.moduleName, moduleName, KERNELOBJECT_MAX_NAME_LENGTH)) {
+			return &redirect;
+		}
+	}
+	return nullptr;
+}
+
 void ImportFuncSymbol(const FuncSymbolImport &func, bool reimporting, const char *importingModule) {
-	bool shouldHLE = ShouldHLEModuleByImportName(func.moduleName);
+	// A CFW hooked this import - keep it, unless another module has been loaded over it since.
+	auto hooked = g_hookedImportStubs.find(func.stubAddr);
+	if (hooked != g_hookedImportStubs.end()) {
+		if (Memory::IsValidRange(func.stubAddr, 8) && Memory::ReadUnchecked_U32(func.stubAddr) == hooked->second) {
+			return;
+		}
+		g_hookedImportStubs.erase(hooked);
+	}
+	// A user syscall hook overrides the direct function target, including for modules loaded later.
+	if (IsUserModeStub(func.stubAddr)) {
+		if (const FuncSymbolImport *redirect = FindRedirect(g_syscallRedirects, func.moduleName, func.nid)) {
+			INFO_LOG(Log::sceModule, "%s's import of %s/%08x goes to %08x (sctrlHENPatchSyscall)", importingModule, func.moduleName, func.nid, redirect->stubAddr);
+			WriteFuncStub(func.stubAddr, redirect->stubAddr);
+			currentMIPS->InvalidateICacheRangeDeferred(func.stubAddr, 8);
+			return;
+		}
+	}
+	if (const FuncSymbolImport *redirect = FindRedirect(g_hijackRedirects, func.moduleName, func.nid)) {
+		INFO_LOG(Log::sceModule, "%s's import of %s/%08x goes to %08x (sctrlHENHijackFunction)", importingModule, func.moduleName, func.nid, redirect->stubAddr);
+		WriteFuncStub(func.stubAddr, redirect->stubAddr);
+		currentMIPS->InvalidateICacheRangeDeferred(func.stubAddr, 8);
+		return;
+	}
+
+	bool shouldHLE = ShouldHLEModuleByImportName(func.moduleName) && !FuncIsLLEOverride(func.moduleName, func.nid);
 
 	// Prioritize HLE implementations, if we should HLE this.
 	if (shouldHLE && GetHLEFunc(func.moduleName, func.nid)) {
@@ -841,7 +1100,7 @@ void ImportFuncSymbol(const FuncSymbolImport &func, bool reimporting, const char
 		for (auto it = module->exportedFuncs.begin(), end = module->exportedFuncs.end(); it != end; ++it) {
 			if (it->Matches(func)) {
 				if (reimporting && Memory::Read_Instruction(func.stubAddr) != MIPS_MAKE_J(it->symAddr)) {
-					WARN_LOG_REPORT(Log::Loader, "Reimporting: func import %s/%08x changed", func.moduleName, func.nid);
+					WARN_LOG(Log::Loader, "Reimporting: func import %s/%08x changed", func.moduleName, func.nid);
 				}
 				WriteFuncStub(func.stubAddr, it->symAddr);
 				currentMIPS->InvalidateICacheRangeDeferred(func.stubAddr, 8);
@@ -855,7 +1114,7 @@ void ImportFuncSymbol(const FuncSymbolImport &func, bool reimporting, const char
 		// We used to report this, but I don't think it's very interesting anymore.
 		WARN_LOG(Log::Loader, "Unknown syscall from known HLE module '%s': 0x%08x (import for '%s')", func.moduleName, func.nid, importingModule);
 	} else {
-		INFO_LOG(Log::Loader, "Function (%s,%08x) unresolved in '%s', storing for later resolving", func.moduleName, func.nid, importingModule);
+		DEBUG_LOG(Log::Loader, "Function (%s,%08x) unresolved in '%s', storing for later resolving", func.moduleName, func.nid, importingModule);
 	}
 
 	if (shouldHLE || !reimporting) {
@@ -1012,7 +1271,8 @@ static bool KernelImportModuleFuncs(PSPModule *module, u32 *firstImportStubAddr,
 		return false;
 	}
 	if (!Memory::IsValidRange(module->libstub, module->libstubend - module->libstub)) {
-		ERROR_LOG_REPORT(Log::Loader, "Garbage libstub address %08x or end %08x", module->libstub, module->libstubend);
+		// If we end up here, something has gone very badly.
+		ERROR_LOG_REPORT(Log::Loader, "%s: Garbage libstub address %08x or end %08x", module->nm.name, module->libstub, module->libstubend);
 		return false;
 	}
 
@@ -1091,7 +1351,7 @@ static bool KernelImportModuleFuncs(PSPModule *module, u32 *firstImportStubAddr,
 		if (entry->numVars > 0 && entry->varData != 0 && !reimporting) {
 			// Note: the whole array has to be valid, not just the first word - numVars comes from the module.
 			if (!Memory::IsValidRange(entry->varData, entry->numVars * 8)) {
-				ERROR_LOG_REPORT(Log::Loader, "Crazy varData address %08x (%d vars), skipping rest of module", entry->varData, entry->numVars);
+				ERROR_LOG(Log::Loader, "Crazy varData address %08x (%d vars), skipping rest of module", entry->varData, entry->numVars);
 				needReport = true;
 				continue;
 			}
@@ -1158,6 +1418,10 @@ static bool KernelImportModuleFuncs(PSPModule *module, u32 *firstImportStubAddr,
 			snprintf(temp, sizeof(temp), "%s ver=%04x, flags=%04x, size=%d, numVars=%d, numFuncs=%d, nidData=%08x, firstSym=%08x, varData=%08x, extra=%08x\n",
 				modulename, entry->version, entry->flags, entry->size, entry->numVars, entry->numFuncs, entry->nidData, entry->firstSymAddr, entry->size >= 6 ? (u32)entry->varData : 0, entry->size >= 7 ? (u32)entry->extra : 0);
 			debugInfo += temp;
+			// The loop above stops here too. Without this, the same entry is appended until memory runs out.
+			if (entry->size == 0) {
+				break;
+			}
 		}
 
 		Reporting::ReportMessage("Module linking debug info:\n%s", debugInfo.c_str());
@@ -1166,14 +1430,14 @@ static bool KernelImportModuleFuncs(PSPModule *module, u32 *firstImportStubAddr,
 	return true;
 }
 
-static int gzipDecompress(u8 *OutBuffer, int OutBufferLength, u8 *InBuffer) {
+static int gzipDecompress(u8 *OutBuffer, int OutBufferLength, const u8 *InBuffer, int InBufferLength) {
 	int err;
 	z_stream stream;
 	u8 *outBufferPtr;
 
 	outBufferPtr = OutBuffer;
-	stream.next_in = InBuffer;
-	stream.avail_in = (uInt)OutBufferLength;
+	stream.next_in = (Bytef *)InBuffer;
+	stream.avail_in = (uInt)InBufferLength;
 	stream.next_out = outBufferPtr;
 	stream.avail_out = (uInt)OutBufferLength;
 	stream.zalloc = (alloc_func)0;
@@ -1388,6 +1652,117 @@ static std::string ResolveVshModelModule(const char *path) {
 	return std::string(path);
 }
 
+// ARK-4 keeps its modules in FLASH0.ARK, a list of (u32 size, u8 name length, name, data) after
+// a u32 count, which its boot code mounts over flash0 - so they win over a copy in flash0 itself,
+// which a NAND that ARK was once flashed to fully may still have. name is the path in flash0.
+// Where name's data is in g_arkFlash0, or false if it isn't there.
+static bool FindArkFlash0Entry(std::string_view name, size_t *offset, u32 *size) {
+	if (!g_arkFlash0Read) {
+		g_arkFlash0Read = true;
+		if (pspFileSystem.ReadEntireFile("ms0:/PSP/SAVEDATA/ARK_01234/FLASH0.ARK", g_arkFlash0, true) < 0) {
+			g_arkFlash0.clear();
+		}
+	}
+	const std::vector<u8> &ark = g_arkFlash0;
+	size_t pos = 4;
+	while (pos + 5 <= ark.size()) {
+		const u32 entrySize = ark[pos] | (ark[pos + 1] << 8) | (ark[pos + 2] << 16) | ((u32)ark[pos + 3] << 24);
+		const u8 nameLen = ark[pos + 4];
+		pos += 5;
+		if (pos + nameLen + (size_t)entrySize > ark.size()) {
+			break;
+		}
+		const std::string_view entry((const char *)&ark[pos], nameLen);
+		pos += nameLen;
+		if (equalsNoCase(entry, name)) {
+			*offset = pos;
+			*size = entrySize;
+			return true;
+		}
+		pos += entrySize;
+	}
+	return false;
+}
+
+static bool ReadArkFlash0Archive(std::string_view name, std::vector<u8> &data) {
+	size_t offset;
+	u32 size;
+	if (!FindArkFlash0Entry(name, &offset, &size)) {
+		return false;
+	}
+	data.assign(g_arkFlash0.begin() + offset, g_arkFlash0.begin() + offset + size);
+	INFO_LOG(Log::sceModule, "Using %.*s from FLASH0.ARK", STR_VIEW(name));
+	return true;
+}
+
+// A module load from flash0 that ARK's FLASH0.ARK has a file for (vshctrl loads XMB Control so).
+// Only in the XMB: games run on our HLE, not on ARK's modules.
+static bool IsArkFlash0Override(std::string_view path, u32 *size) {
+	size_t offset;
+	return g_runningVSH && startsWith(path, "flash0:") && FindArkFlash0Entry(path.substr(strlen("flash0:")), &offset, size);
+}
+
+static bool ReadArkFlash0Override(std::string_view path, std::vector<u8> &data) {
+	u32 size;
+	return IsArkFlash0Override(path, &size) && ReadArkFlash0Archive(path.substr(strlen("flash0:")), data);
+}
+
+static bool ReadArkFlash0File(const char *name, std::vector<u8> &data) {
+	if (ReadArkFlash0Archive(name, data)) {
+		return true;
+	}
+	if (pspFileSystem.ReadEntireFile(std::string("flash0:") + name, data, true) >= 0) {
+		INFO_LOG(Log::sceModule, "Using %s from flash0", name);
+		return true;
+	}
+	return false;
+}
+
+// On a PSP running ARK-4, its systemctrl comes up at boot and loads vshctrl ahead of the shell,
+// which then patches the shell's modules as they start (the System Information line, ISOs in the
+// game list, ...). We don't run the boot chain, so SystemCtrlForKernel is HLE (SystemCtrl.cpp)
+// and only vshctrl itself is loaded, where ARK's patched pspbtcnf has it: right before vshbridge.
+static void LoadArkVshCtrl() {
+	std::vector<u8> data;
+	if (!ReadArkFlash0File("/kd/ark_vshctrl.prx", data)) {
+		return;
+	}
+	// sceIoOpen
+	InstallHLEFunctionBody("IoFileMgrForUser", "IoFileMgrForKernel", 0x109F50BC);
+	bool tryLoadExec = false;
+	const u32 moduleId = KernelLoadModuleFromData("flash0:/kd/ark_vshctrl.prx", data, 0, nullptr, &tryLoadExec);
+	if ((int)moduleId <= 0) {
+		WARN_LOG(Log::sceModule, "ARK-4's vshctrl is there but didn't load: %08x", moduleId);
+		return;
+	}
+	INFO_LOG(Log::sceModule, "Loaded ARK-4's vshctrl");
+	g_vshModulesToStart.push_back(moduleId);
+
+	// What version to say we are: whatever this ARK's own systemctrl would.
+	std::vector<u8> systemctrl;
+	if (ReadArkFlash0File("/kd/ark_systemctrl.prx", systemctrl)) {
+		__SystemCtrlReadArkVersion(systemctrl);
+	}
+}
+
+// ARK-5 (PSP-Arkfive) adds XMB Control, which its VSH menu needs. Its vshctrl loads it when
+// vsh_module starts, through a StartModule hook (sctrlSetStartModuleExtra) we don't run; its Vita
+// boot configuration has it last, before vshmain, as here.
+static void LoadArkXmbCtrl() {
+	std::vector<u8> data;
+	if (!ReadArkFlash0File("/kd/ark_xmbctrl.prx", data)) {
+		return;
+	}
+	bool tryLoadExec = false;
+	const u32 moduleId = KernelLoadModuleFromData("flash0:/kd/ark_xmbctrl.prx", data, 0, nullptr, &tryLoadExec);
+	if ((int)moduleId <= 0) {
+		WARN_LOG(Log::sceModule, "ARK's XMB Control is there but didn't load: %08x", moduleId);
+		return;
+	}
+	INFO_LOG(Log::sceModule, "Loaded ARK's XMB Control");
+	g_vshModulesToStart.push_back(moduleId);
+}
+
 static void LoadVshKernelModules() {
 	// These 11 are small, simple kernel drivers (a few KB to ~100KB of code each) that don't
 	// declare their own module_start_thread_stacksize, so each start thread gets the kernel
@@ -1425,6 +1800,8 @@ static void LoadVshKernelModules() {
 		LoadVshKernelModule("flash0:/vsh/module/heaparea1.prx", true);
 	}
 
+	LoadArkVshCtrl();
+
 	static const char *const vshUiKernelModulePaths[] = {
 		"flash0:/kd/vshbridge.prx",
 		"flash0:/vsh/module/paf.prx",
@@ -1434,6 +1811,8 @@ static void LoadVshKernelModules() {
 	for (const char *path : vshUiKernelModulePaths) {
 		LoadVshKernelModule(path, true);
 	}
+
+	LoadArkXmbCtrl();
 }
 
 // filename is only used for dumping/metadata.
@@ -1539,7 +1918,8 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 
 	if (Read32(ptr) == SCE_MAGIC) { // "~SCE"
 		const u32 headerSize = *(const u32_le*)(ptr + 4);
-		if (headerSize < elfSize) {
+		// Leave at least the magic read below.
+		if (headerSize < elfSize && elfSize - headerSize >= 4) {
 			// Parse and print the lib info
 			parsePrxLibInfo(ptr, headerSize);
 
@@ -1556,11 +1936,13 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 		DEBUG_LOG(Log::sceModule, "Decrypting ~PSP file");
 		head = (const PSP_Header *)ptr;
 		devkitVersion = head->devkitversion;
+		// Not necessarily terminated.
+		const std::string headModName(head->modname, strnlen(head->modname, sizeof(head->modname)));
 
 		bool wasDisabled;
-		if (ShouldHLEModuleForLoad(head->modname, &wasDisabled)) {
+		if (ShouldHLEModuleForLoad(headModName, &wasDisabled)) {
 			int ver = (head->module_ver_hi << 8) | head->module_ver_lo;
-			INFO_LOG(Log::sceModule, "Loading module %s with version %04x, devkit %08x, crc %x", head->modname, ver, head->devkitversion, module->crc);
+			INFO_LOG(Log::sceModule, "Loading module %s with version %04x, devkit %08x, crc %x", headModName.c_str(), ver, head->devkitversion, module->crc);
 
 			// TODO: Don't conflate these!
 			reportedModule = true;
@@ -1568,7 +1950,7 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 		}
 
 		if (wasDisabled) {
-			g_OSD.Show(OSDType::MESSAGE_WARNING, StringFromFormat("HLE for '%s' has been manually disabled", head->modname));
+			g_OSD.Show(OSDType::MESSAGE_WARNING, StringFromFormat("HLE for '%s' has been manually disabled", headModName.c_str()));
 		}
 		const u8 *in = ptr;
 		const bool isCompressed = (head->comp_attribute & 1) != 0;
@@ -1583,9 +1965,25 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 			return nullptr;
 		}
 		const auto maxElfSize = std::max(head->elf_size, head->psp_size);
-		newptr = new u8[maxElfSize];
+		// elf_size isn't bounded by anything else. Nothing this big fits in PSP RAM.
+		if (maxElfSize > 64 * 1024 * 1024) {
+			*error_string = StringFromFormat("ELF/PRX corrupt, unreasonable size: %u", (u32)maxElfSize);
+			module->Cleanup();
+			kernelObjects.Destroy<PSPModule>(module->GetUID());
+			error = SCE_KERNEL_ERROR_FILEERR;
+			return nullptr;
+		}
+		// Zeroed, since decryption and decompression can fill less than all of it and the ELF
+		// reader is handed the whole buffer.
+		newptr = new u8[maxElfSize]();
 		elfSize = maxElfSize;
 		ptr = newptr;
+		// Modules from a NAND dumped off a real PSP are signchecked to that console (see
+		// pspLooksSignChecked), so they need its Fuse ID even when the caller has none for us.
+		u32 configFuseId[2];
+		if (!fuseId && pspParseFuseId(g_Config.sFuseID, configFuseId)) {
+			fuseId = configFuseId;
+		}
 		int decryptedSize = pspDecryptPRX(in, (u8*)ptr, head->psp_size, prxSeed, fuseId);
 		// If decryption got us nowhere, the PRX may simply not be encrypted - in which case the ELF
 		// starts right after the header. Check the source buffer, not the destination: on the paths
@@ -1595,12 +1993,24 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 			decryptedSize = head->psp_size - 0x150;
 			memcpy(newptr, in + 0x150, decryptedSize);
 			// In this case it's definitely not compressed. Added assert below.
+		} else if (decryptedSize <= 0 && isCompressed && head->psp_size >= 0x150 + 2 && in[0x150] == 0x1F && in[0x151] == 0x8B) {
+			// Not encrypted, just gzipped. Custom firmware (PRO, ARK-4) ships its own modules like
+			// this, under a tag of its own its loader knows not to decrypt.
+			decryptedSize = head->psp_size - 0x150;
+			memcpy(newptr, in + 0x150, decryptedSize);
 		}
 
 		// Don't accept ELFs over 24MB, ones bigger than the buffer we allocated for them - nor ones
 		// with negative size, of course.
 		if (decryptedSize < 0 || decryptedSize > 24 * 1024 * 1024 || decryptedSize > (int)maxElfSize) {
-			*error_string = StringFromFormat("ELF/PRX corrupt, unreasonable decrypted size: %d", (u32)decryptedSize);
+			if (decryptedSize < 0 && pspLooksSignChecked(in)) {
+				// Not corrupt - flashed on a real PSP (CFW installers do this too), and keyed to it.
+				*error_string = fuseId
+					? "PRX is signchecked to a different PSP than the Fuse ID set (FuseID in ppsspp.ini)"
+					: "PRX is signchecked to the PSP it was flashed on - set that PSP's Fuse ID (FuseID in ppsspp.ini, 12 hex digits)";
+			} else {
+				*error_string = StringFromFormat("ELF/PRX corrupt, unreasonable decrypted size: %d", (u32)decryptedSize);
+			}
 			delete [] newptr;
 			module->Cleanup();
 			kernelObjects.Destroy<PSPModule>(module->GetUID());
@@ -1632,13 +2042,13 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 			} else {
 				scheme = "gzip";
 				_dbg_assert_(Read32(ptr + 0x150) != ELF_MAGIC);
-				outBytes = gzipDecompress((u8 *)ptr, maxElfSize, temp);
+				outBytes = gzipDecompress((u8 *)ptr, maxElfSize, temp, decryptedSize);
 			}
 			free(temp);
 			if (outBytes < 0) {
 				// Bail out cleanly rather than falling through to parse whatever's left in the
 				// buffer (still compressed, not a valid ELF) as if it were real code.
-				*error_string = StringFromFormat("Module '%s' %s decompression failed", head->modname, scheme);
+				*error_string = StringFromFormat("Module '%s' %s decompression failed", headModName.c_str(), scheme);
 				delete [] newptr;
 				module->Cleanup();
 				kernelObjects.Destroy<PSPModule>(module->GetUID());
@@ -1646,7 +2056,7 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 				error = SCE_KERNEL_ERROR_FILEERR;
 				return nullptr;
 			}
-			INFO_LOG(Log::sceModule, "'%s' is %s-compressed, decompressing (%d -> %d bytes, bufmax=%d).", head->modname, scheme, decryptedSize, outBytes, maxElfSize);
+			INFO_LOG(Log::sceModule, "'%s' is %s-compressed, decompressing (%d -> %d bytes, bufmax=%d).", headModName.c_str(), scheme, decryptedSize, outBytes, maxElfSize);
 		}
 
 		if (fakeLoadedModule) {
@@ -1655,7 +2065,7 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 			std::string elfFilename(KeepAfterLast(filename, '/'));
 			if (elfFilename.empty() || startsWith(elfFilename, "sce_lbn")) {
 				// Use the name from the header.
-				elfFilename = head->modname;
+				elfFilename = headModName;
 			}
 			DumpFileIfEnabled(ptr, (u32)elfSize, elfFilename.c_str(), DumpFileType::PRX);
 
@@ -1794,7 +2204,7 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 	else
 		modinfoaddr = reader.GetSegmentVaddr(0) + (reader.GetSegmentPaddr(0) & 0x7FFFFFFF) - reader.GetSegmentOffset(0);
 
-	if (!Memory::IsValidAddress(modinfoaddr)) {
+	if (!Memory::IsValidRange(modinfoaddr, sizeof(PspModuleInfo))) {
 		*error_string = StringFromFormat("Bad module info address %08x", modinfoaddr);
 		ERROR_LOG(Log::sceModule, "Bad module info address %08x", modinfoaddr);
 		delete[] newptr;
@@ -1805,6 +2215,8 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 	}
 
 	modinfo = (const PspModuleInfo *)Memory::GetPointerUnchecked(modinfoaddr);
+	// Not necessarily terminated.
+	const std::string modInfoName(modinfo->name, strnlen(modinfo->name, sizeof(modinfo->name)));
 
 	module->nm.nsegment = reader.GetNumSegments();
 	module->nm.attribute = modinfo->moduleAttrs;
@@ -1812,14 +2224,18 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 	// name check is for firmware 1.50, whose vshmain.prx declares no attributes at all - Sony
 	// only started setting PSP_MODULE_VSH_MODE in 1.52. Without it the whole VSH bootstrap
 	// below was skipped and the shell ran with none of its support modules loaded.
-	if ((module->nm.attribute & PSP_MODULE_VSH_MODE) != 0 || equals(modinfo->name, "vsh_module")) {
+	if ((module->nm.attribute & PSP_MODULE_VSH_MODE) != 0 || modInfoName == "vsh_module") {
 		g_runningVSH = true;
-		INFO_LOG(Log::sceModule, "VSH mode module detected: %s", modinfo->name);
+		INFO_LOG(Log::sceModule, "VSH mode module detected: %s", modInfoName.c_str());
+		// The shell booted without a game: its drive starts out empty, for a disc to go in later.
+		if (!pspFileSystem.GetSystem("disc0:")) {
+			__UmdEject();
+		}
 	}
 
 	// OK, even if it's an ELF module, it might be one we shouldn't fully load and execute!
 	// This is seen with mpeg.prx in Tony Hawk's Underground 2, see #20568.
-	if (ShouldHLEModuleForLoad(modinfo->name)) {
+	if (ShouldHLEModuleForLoad(modInfoName)) {
 		// We load it, but at least we don't run any part of it.
 		module->isFake = true;
 	}
@@ -1894,7 +2310,7 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 	module->libstub = modinfo->libstub;
 	module->libstubend = modinfo->libstubend;
 
-	INFO_LOG(Log::Loader, "Module %s: %08x %08x %08x", modinfo->name, modinfo->gp, modinfo->libent, modinfo->libstub);
+	INFO_LOG(Log::Loader, "Module %s: %08x %08x %08x", modInfoName.c_str(), modinfo->gp, modinfo->libent, modinfo->libstub);
 	DEBUG_LOG(Log::Loader,"===================================================");
 
 	u32 firstImportStubAddr = 0;
@@ -1975,9 +2391,7 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 		}
 
 		if (scan) {
-			// TODO: Limit this to the newly loaded range! This is expensive, well, at least in debug builds
-			// and the cause of stutter during Wipeout Pure initialization.
-			MIPSAnalyst::FinalizeScan(insertSymbols);
+			MIPSAnalyst::FinalizeScan(insertSymbols, module->textStart, module->textEnd);
 		}
 	}
 
@@ -2002,10 +2416,26 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 	module->nm.stub_top = modinfo->libstub;
 	module->nm.stub_size = modinfo->libstubend - modinfo->libstub;
 
-	const u32_le *entPos = (u32_le *)Memory::GetPointerOrException(modinfo->libent);
-	const u32_le *entEnd = (u32_le *)Memory::GetPointerOrException(modinfo->libentend);
+	const u32_le *entPos = nullptr;
+	const u32_le *entEnd = nullptr;
+	const u32_le *entBegin = nullptr;
+	// A module that wasn't relocated (cut off before its relocations, see LoadInto) still has
+	// link-time addresses here.
+	if (Memory::IsValidRange(modinfo->libent, modinfo->libentend - modinfo->libent)) {
+		entPos = (const u32_le *)Memory::GetPointerUnchecked(modinfo->libent);
+		entEnd = (const u32_le *)Memory::GetPointerUnchecked(modinfo->libentend);
+		entBegin = entPos;
+	} else {
+		WARN_LOG(Log::Loader, "Garbage libent address %08x or end %08x, no exports", modinfo->libent, modinfo->libentend);
+	}
 
 	for (int m = 0; entPos < entEnd; ++m) {
+		const u32 entAddr = modinfo->libent + (u32)((const u8 *)entPos - (const u8 *)entBegin);
+		// Read as a whole struct below, even when the entry is shorter.
+		if (!Memory::IsValidRange(entAddr, sizeof(PspLibEntEntry))) {
+			WARN_LOG_REPORT(Log::Loader, "Export entry at %08x runs off the end of memory", entAddr);
+			break;
+		}
 		const PspLibEntEntry *ent = (const PspLibEntEntry *)entPos;
 		entPos += ent->size;
 		if (ent->size == 0) {
@@ -2016,7 +2446,7 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 
 		const u32 variableCount = ent->size <= 4 ? ent->vcount : std::max((u32)ent->vcount , (u32)ent->vcountNew);
 		const char *name;
-		if (Memory::IsValidAddress(ent->name)) {
+		if (ent->name != 0 && Memory::IsValidNullTerminatedString(ent->name)) {
 			name = Memory::GetCharPointer(ent->name);
 		} else if (ent->name == 0) {
 			name = module->nm.name;
@@ -2026,9 +2456,11 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 
 		INFO_LOG(Log::Loader, "Exporting ent %d named %s, %d funcs, %d vars, resident %08x", m, name, ent->fcount, ent->vcount, ent->resident);
 
-		if (!Memory::IsValidAddress(ent->resident)) {
+		// The NIDs, then the addresses, one word each per function and variable.
+		const u32 residentBytes = ((u32)ent->fcount + variableCount) * 8;
+		if (!Memory::IsValidAddress(ent->resident) || !Memory::IsValidRange(ent->resident, residentBytes)) {
 			if (ent->fcount + variableCount > 0) {
-				WARN_LOG_REPORT(Log::Loader, "Invalid export resident address %08x", ent->resident);
+				WARN_LOG_REPORT(Log::Loader, "Invalid export resident address %08x (%d funcs, %d vars)", ent->resident, ent->fcount, variableCount);
 			}
 			continue;
 		}
@@ -2089,6 +2521,12 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 
 			if (!Memory::IsValidAddress(exportAddr)) {
 				WARN_LOG(Log::Loader, "Invalid var %d, nid %08x, export address %08x", j, nid, exportAddr);
+				continue;
+			}
+			// The thread parameter variables below are four words.
+			const bool isThreadParam = nid == NID_MODULE_START_THREAD_PARAMETER || nid == NID_MODULE_STOP_THREAD_PARAMETER || nid == NID_MODULE_REBOOT_BEFORE_THREAD_PARAMETER;
+			if ((isThreadParam && !Memory::IsValidRange(exportAddr, 16)) || (nid == NID_MODULE_SDK_VERSION && !Memory::IsValidRange(exportAddr, 4))) {
+				WARN_LOG(Log::Loader, "Var %d, nid %08x, export address %08x runs off the end of memory", j, nid, exportAddr);
 				continue;
 			}
 
@@ -2163,8 +2601,8 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 
 	delete [] newptr;
 
-	if (!reportedModule && ShouldHLEModuleForLoad(modinfo->name)) {
-		INFO_LOG(Log::sceModule, "Loading module %s with version %04x, devkit %08x", modinfo->name, modinfo->moduleVersion, devkitVersion);
+	if (!reportedModule && ShouldHLEModuleForLoad(modInfoName)) {
+		INFO_LOG(Log::sceModule, "Loading module %s with version %04x, devkit %08x", modInfoName.c_str(), modinfo->moduleVersion, devkitVersion);
 
 		if (!strcmp(modinfo->name, "sceMpeg_library")) {
 			__MpegLoadModule(modinfo->moduleVersion, module->crc);
@@ -2175,6 +2613,16 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 		if (!strcmp(modinfo->name, "sceATRAC3plus_Library")) {
 			__AtracNotifyLoadModule(modinfo->moduleVersion, module->crc, module->GetBSSAddr(), module->nm.bss_size);
 		}
+	}
+
+	if (PopsBootActive() && !strcmp(modinfo->name, "pops")) {
+		u32 decodeStub = 0;
+		for (const FuncSymbolImport &func : module->importedFuncs) {
+			if (func.nid == 0x0090B2C8 && !strncmp(func.moduleName, "scePopsMan", KERNELOBJECT_MAX_NAME_LENGTH)) {
+				decodeStub = func.stubAddr;
+			}
+		}
+		__PopsBootPatchEmulator(module->nm.text_addr, module->nm.text_size, decodeStub);
 	}
 
 	System_Notify(SystemNotification::SYMBOL_MAP_UPDATED);
@@ -2205,6 +2653,21 @@ bool KernelUnloadModuleByID(SceUID moduleId) {
 	return true;
 }
 
+void KernelReimportLibrary(std::string_view importName) {
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (!module) {
+			continue;
+		}
+		for (const FuncSymbolImport &func : module->importedFuncs) {
+			if (equals(importName, func.moduleName)) {
+				ImportFuncSymbol(func, true, module->nm.name);
+			}
+		}
+	}
+}
+
 bool KernelModuleIsLoaded(std::string_view name) {
 	u32 error;
 	for (SceUID moduleId : loadedModules) {
@@ -2227,7 +2690,7 @@ SceUID KernelLoadModule(const std::string &filename, std::string *error_string, 
 
 	u32 error = SCE_KERNEL_ERROR_ILLEGAL_OBJECT;
 	u32 magic;
-	PSPModule *module = __KernelLoadELFFromPtr(&buffer[0], buffer.size(), 0, fromTop, error_string, &magic, filename, error);
+	PSPModule *module = __KernelLoadELFFromPtr(buffer.data(), buffer.size(), 0, fromTop, error_string, &magic, filename, error);
 
 	if (module == nullptr)
 		return error;
@@ -2236,17 +2699,20 @@ SceUID KernelLoadModule(const std::string &filename, std::string *error_string, 
 
 // filename is only used for dumping etc.
 static PSPModule *__KernelLoadModule(u8 *fileptr, size_t fileSize, SceKernelLMOption *options, std::string_view filename, std::string *error_string) {
+	PROFILE_THIS_SCOPE("module_load");
+	PROFILE_LABEL_COPY(std::string(filename).c_str());
 	PSPModule *module = nullptr;
 	// Check for PBP
 	if (fileSize >= sizeof(PSP_Header) && memcmp(fileptr, "\0PBP", 4) == 0) {
 		// PBP!
 		u32_le version;
 		memcpy(&version, fileptr + 4, 4);
-		u32_le offset0, offsets[16];
+		u32_le offset0, offsets[16]{};
 
 		memcpy(&offset0, fileptr + 8, 4);
 		int numfiles = (offset0 - 8) / 4;
-		if (numfiles <= 0 || numfiles > 16) {
+		// offsets[5] and [6] are used below.
+		if (numfiles < 7 || numfiles > 16) {
 			*error_string = "Invalid PBP header - can't load";
 			return nullptr;
 		}
@@ -2297,14 +2763,19 @@ static void __KernelStartModule(PSPModule *m, int args, const char *argp, SceKer
 	m->nm.status = MODULE_STATUS_STARTED;
 	if (m->nm.module_start_func != 0 && m->nm.module_start_func != (u32)-1)
 	{
-		if (m->nm.module_start_func != m->nm.entry_addr)
-			WARN_LOG_REPORT(Log::Loader, "Main module has start func (%08x) different from entry (%08x)?", m->nm.module_start_func, m->nm.entry_addr);
-		// TODO: Should we try to run both?
+		if (m->nm.module_start_func != m->nm.entry_addr) {
+			// This is mostly seen in game modifications.
+			// Only module_start_func runs.
+			INFO_LOG(Log::Loader, "Main module has start func (%08x) different from entry (%08x)?", m->nm.module_start_func, m->nm.entry_addr);
+		}
 		currentMIPS->pc = m->nm.module_start_func;
 	}
 
 	SceUID threadID = __KernelSetupRootThread(m->GetUID(), args, argp, options->priority, options->stacksize, options->attribute);
 	__KernelSetThreadRA(threadID, NID_MODULERETURN);
+	g_mainModuleThread = threadID;
+	g_mainModuleThreadModule = m->GetUID();
+	g_mainModuleEntry = 0;
 }
 
 u32 __KernelGetModuleGP(SceUID uid) {
@@ -2362,7 +2833,7 @@ void __KernelLoadReset() {
 // Shared by __KernelLoadExec (loading from a file) and __KernelLoadExecFromBuffer (loading
 // from a buffer already in RAM, as used by the VSH's USB/WLAN game-push feature) - everything
 // past the point where we have the executable's bytes in hand.
-static bool __KernelLoadExecFromPtr(MIPSState * mips, const u8 *data, size_t size, const char *filename, u32 paramPtr, std::string *error_string) {
+static bool __KernelLoadExecFromPtr(MIPSState * mips, const u8 *data, size_t size, const char *filename, u32 paramPtr, std::string *error_string, const std::vector<u8> *hostArgs = nullptr) {
 	SceKernelLoadExecParam param{};
 
 	auto paramData = PSPPointer<SceKernelLoadExecParam>::Create(paramPtr);
@@ -2373,7 +2844,11 @@ static bool __KernelLoadExecFromPtr(MIPSState * mips, const u8 *data, size_t siz
 
 	u8 *param_argp = nullptr;
 	u8 *param_key = nullptr;
-	if (param.args > 0) {
+	if (hostArgs) {
+		param.args = (u32)hostArgs->size();
+		param_argp = new u8[param.args];
+		memcpy(param_argp, hostArgs->data(), param.args);
+	} else if (param.args > 0) {
 		u32 argpAddr = param.argp;
 		param_argp = new u8[param.args];
 		Memory::Memcpy(param_argp, argpAddr, param.args, "KernelLoadParam");
@@ -2426,6 +2901,16 @@ static bool __KernelLoadExecFromPtr(MIPSState * mips, const u8 *data, size_t siz
 	if (module->nm.module_start_thread_stacksize != 0)
 		option.stacksize = module->nm.module_start_thread_stacksize;
 
+	if (!g_runningVSH && LLEUtilityEnabled()) {
+		std::string err;
+		SceUID utilId = KernelLoadModule("flash0:/kd/utility.prx", &err);
+		INFO_LOG(Log::sceModule, "LLE utility: load utility.prx = %08x %s", utilId, err.c_str());
+		if (utilId >= 0) {
+			int res = __KernelStartModule(utilId, 0, 0, 0, nullptr, nullptr);
+			INFO_LOG(Log::sceModule, "LLE utility: start = %08x", res);
+		}
+	}
+
 	if (g_runningVSH) {
 		// NOTE: JPCSP's --vsh handler additionally forces the root thread into kernel mode
 		// with the lowest priority (0x7E) after loading, to mirror real hardware. Tried here
@@ -2438,7 +2923,7 @@ static bool __KernelLoadExecFromPtr(MIPSState * mips, const u8 *data, size_t siz
 	}
 
 	INFO_LOG(Log::System, "Starting modules...");
-	if (paramPtr)
+	if (paramPtr || hostArgs)
 		__KernelStartModule(module, param.args, (const char*)param_argp, &option);
 	else
 		__KernelStartModule(module, (u32)strlen(filename) + 1, filename, &option);
@@ -2463,7 +2948,7 @@ static bool __KernelLoadExecFromPtr(MIPSState * mips, const u8 *data, size_t siz
 	return true;
 }
 
-bool __KernelLoadExec(MIPSState *mips, const char *filename, u32 paramPtr, std::string *error_string) {
+bool __KernelLoadExec(MIPSState *mips, const char *filename, u32 paramPtr, std::string *error_string, const std::vector<u8> *hostArgs) {
 	std::vector<uint8_t> fileData;
 	if (pspFileSystem.ReadEntireFile(filename, fileData) < 0) {
 		ERROR_LOG(Log::Loader, "Failed to load executable %s - file doesn't exist", filename);
@@ -2472,7 +2957,7 @@ bool __KernelLoadExec(MIPSState *mips, const char *filename, u32 paramPtr, std::
 		return false;
 	}
 
-	return __KernelLoadExecFromPtr(mips, fileData.data(), fileData.size(), filename, paramPtr, error_string);
+	return __KernelLoadExecFromPtr(mips, fileData.data(), fileData.size(), filename, paramPtr, error_string, hostArgs);
 }
 
 bool __KernelLoadExecFromBuffer(MIPSState *mips, const u8 *data, size_t size, u32 paramPtr, std::string *error_string) {
@@ -2502,16 +2987,39 @@ bool __KernelLoadGEDump(MIPSState *mips, std::string_view base_filename, std::st
 	return true;
 }
 
-int __KernelGPUReplay() {
+void __KernelLoadStateBootStub(MIPSState *mips) {
+	__KernelLoadReset();
+
+	constexpr u32 codeStartAddr = PSP_GetUserMemoryBase();
+	mips->pc = codeStartAddr;
+	// b . (to itself), and the delay slot.
+	Memory::WriteUnchecked_U32(MIPS_MAKE_B(-1), codeStartAddr);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_NOP(), codeStartAddr + 4);
+
+	PSPModule *module = new PSPModule();
+	kernelObjects.Create(module);
+	loadedModules.insert(module->GetUID());
+	memset(&module->nm, 0, sizeof(module->nm));
+	module->isFake = true;
+	module->nm.entry_addr = codeStartAddr;
+	module->nm.gp_value = -1;
+
+	SceUID threadID = __KernelSetupRootThread(module->GetUID(), 0, nullptr, 0x20, 0x1000, 0);
+	__KernelSetThreadRA(threadID, NID_MODULERETURN);
+
+	__KernelStartIdleThreads(module->GetUID());
+}
+
+int __KernelGPUReplay(MIPSState *mips) {
 	// Special ABI: s0 and s1 are the "args".  Not null terminated.
-	const char *filenamep = Memory::GetCharPointer(currentMIPS->r[MIPS_REG_S1]);
+	const char *filenamep = Memory::GetCharPointer(mips->r[MIPS_REG_S1]);
 	if (!filenamep) {
 		ERROR_LOG(Log::G3D, "__KernelGPUReplay: Failed to load dump filename");
 		Core_Stop();
 		return 0;
 	}
 
-	std::string filename(filenamep, currentMIPS->r[MIPS_REG_S0]);
+	std::string filename(filenamep, mips->r[MIPS_REG_S0]);
 	GPURecord::ReplayResult result = GPURecord::RunMountedReplay(filename);
 
 	if (result == GPURecord::ReplayResult::Error) {
@@ -2533,7 +3041,64 @@ int __KernelGPUReplay() {
 	return hleNoLog(result == GPURecord::ReplayResult::Break ? 1 : 0);
 }
 
-int sceKernelLoadExec(const char *filename, u32 paramPtr) {
+// The XMB starting a disc game or something on the memory stick. Rather than swapping it in under
+// the XMB's session, the frontend boots it like it boots anything, so it gets its PARAM.SFO, compat
+// flags, game config, window title and so on. False for anything else, which loads in place.
+static bool RebootFromVSHInto(const std::string &filename) {
+	// Some discs (the EUR Video Demo Disc) list a game whose executables are all zeroes. Loaded in
+	// place, that fails back to the XMB.
+	const auto isExecutable = [](const char *path) {
+		u8 head[4]{};
+		const int fd = pspFileSystem.OpenFile(path, FILEACCESS_READ);
+		if (fd < 0) {
+			return false;
+		}
+		const size_t read = pspFileSystem.ReadFile(fd, head, sizeof(head));
+		pspFileSystem.CloseFile(fd);
+		return read == sizeof(head) && (memcmp(head, "~PSP", 4) == 0 || memcmp(head, "\x7F" "ELF", 4) == 0);
+	};
+
+	const Path disc = __UmdGetPath();
+	Path hostPath;
+	if (filename == "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN" || filename == "disc0:/PSP_GAME/SYSDIR/BOOT.BIN") {
+		if (isExecutable("disc0:/PSP_GAME/SYSDIR/EBOOT.BIN") || isExecutable("disc0:/PSP_GAME/SYSDIR/BOOT.BIN")) {
+			hostPath = disc;
+		}
+	} else if (startsWith(filename, "ms0:/") && (endsWithNoCase(filename, ".iso") || endsWithNoCase(filename, ".cso") ||
+		endsWithNoCase(filename, ".zso") || endsWithNoCase(filename, ".chd"))) {
+		// A disc image, which CFW (ARK-4's vshctrl) lists in the game menu and launches like this.
+		hostPath = GetSysDirectory(DIRECTORY_MEMSTICK_ROOT) / filename.substr(strlen("ms0:/"));
+		if (!File::Exists(hostPath)) {
+			return false;
+		}
+		BootRequest request;
+		request.fileToStart = hostPath;
+		request.launchedFromVSH = VSHLaunch{ PSP_CoreParameter().fileToStart, g_vshmainArgs };
+		PSP_RequestBoot(request);
+		return true;
+	} else if (startsWith(filename, "ms0:/PSP/GAME") && endsWithNoCase(filename, "/EBOOT.PBP")) {
+		hostPath = GetSysDirectory(DIRECTORY_MEMSTICK_ROOT) / filename.substr(strlen("ms0:/"));
+		if (!File::Exists(hostPath)) {
+			WARN_LOG(Log::sceModule, "No %s for %s, starting it in place", hostPath.c_str(), filename.c_str());
+			return false;
+		}
+	}
+	if (hostPath.empty()) {
+		return false;
+	}
+
+	BootRequest request;
+	request.fileToStart = hostPath;
+	// Homebrew keeps the disc that's in the drive.
+	if (hostPath != disc) {
+		request.mountIso = disc;
+	}
+	request.launchedFromVSH = VSHLaunch{ PSP_CoreParameter().fileToStart, g_vshmainArgs };
+	PSP_RequestBoot(request);
+	return true;
+}
+
+int sceKernelLoadExec(MIPSState *mips, const char *filename, u32 paramPtr) {
 	std::string exec_filename = filename;
 	PSPFileInfo info = pspFileSystem.GetFileInfo(exec_filename);
 
@@ -2558,8 +3123,27 @@ int sceKernelLoadExec(const char *filename, u32 paramPtr) {
 	}
 
 	DEBUG_LOG(Log::sceModule, "sceKernelLoadExec(name=%s,...): loading %s", filename, exec_filename.c_str());
+	if (g_runningVSH) {
+		// The XMB launching something: keep its vshmain args for when it comes back.
+		g_vshmainArgs.clear();
+		auto vshParam = PSPPointer<SceKernelLoadExecVSHParam>::Create(paramPtr);
+		if (vshParam.IsValid() && vshParam->size >= offsetof(SceKernelLoadExecVSHParam, vshmainArgs) + 4 &&
+			vshParam->vshmainArgsSize != 0 && Memory::IsValidRange(vshParam->vshmainArgs, vshParam->vshmainArgsSize)) {
+			const u8 *args = Memory::GetPointerUnchecked(vshParam->vshmainArgs);
+			g_vshmainArgs.assign(args, args + vshParam->vshmainArgsSize);
+		}
+		INFO_LOG(Log::sceModule, "Keeping %d bytes of vshmain args", (int)g_vshmainArgs.size());
+		if (RebootFromVSHInto(exec_filename)) {
+			__KernelSwitchOffThread("XMB started a game");
+			return hleLogInfo(Log::sceModule, 0, "rebooting into it");
+		}
+	}
 	std::string error_string;
-	if (!__KernelLoadExec(currentMIPS, exec_filename.c_str(), paramPtr, &error_string)) {
+	if (!__KernelLoadExec(mips, exec_filename.c_str(), paramPtr, &error_string)) {
+		// The old program is gone by now. A game the XMB couldn't start goes back to the XMB.
+		if (__KernelExitToVSH(mips)) {
+			return hleLogError(Log::sceModule, 0, "failed: %s, back to the VSH", error_string.c_str());
+		}
 		Core_HLEError("sceKernelLoadExec failed: " + error_string);
 		return hleLogError(Log::sceModule, -1, "failed: %s", error_string.c_str());;
 	}
@@ -2569,7 +3153,94 @@ int sceKernelLoadExec(const char *filename, u32 paramPtr) {
 	return hleLogDebug(Log::sceModule, 0);
 }
 
-static u32 KernelLoadModuleFromData(const char *name, std::vector<uint8_t> &fileData, u32 flags, const SceKernelLMOption *lmoption, bool *tryLoadExec, const u8 *secureId = nullptr, const u32 *fuseId = nullptr);
+// The XMB's args from when it launched a game tell it that it's coming back (and not to auto-start
+// the disc in the drive, say). vshmain's module_start only takes them (copying them into its state)
+// when they're 0x20 or 0x400 bytes and start with that size and then 0x20, which it doesn't write
+// itself.
+static std::vector<u8> VshmainReturnArgs(const std::vector<u8> &launchArgs) {
+	std::vector<u8> args = launchArgs;
+	if (args.size() >= 8) {
+		u32 header[2] = { (u32)args.size(), 0x20 };
+		memcpy(args.data(), header, sizeof(header));
+	}
+	return args;
+}
+
+// For a game the XMB booted, or loaded in place under its own session: the boot that takes it back
+// to the XMB. False otherwise (or for the XMB itself, or the PS1 emulator, which has its own HOME menu
+// with its own way out).
+static bool GetExitToVSHRequest(BootRequest *request) {
+	if (g_runningVSH || PopsBootActive()) {
+		return false;
+	}
+	const std::optional<VSHLaunch> &launchedFromVSH = PSP_CoreParameter().launchedFromVSH;
+	if (launchedFromVSH) {
+		request->fileToStart = launchedFromVSH->vshmain;
+		request->vshmainArgs = VshmainReturnArgs(launchedFromVSH->vshmainArgs);
+	} else if (PSP_CoreParameter().fileToStart.GetFilename() == "vshmain.prx") {
+		// Loaded in place: the XMB's own boot file is what we started from.
+		request->fileToStart = PSP_CoreParameter().fileToStart;
+		request->vshmainArgs = VshmainReturnArgs(g_vshmainArgs);
+	} else {
+		return false;
+	}
+	request->mountIso = __UmdGetPath();
+	return true;
+}
+
+bool __KernelCanExitToVSH() {
+	BootRequest request;
+	return GetExitToVSHRequest(&request);
+}
+
+bool __KernelRequestExitToVSH() {
+	BootRequest request;
+	if (!GetExitToVSHRequest(&request)) {
+		return false;
+	}
+	INFO_LOG(Log::sceModule, "Quitting the game: back to the XMB");
+	// Stops the core; the frontend then boots the XMB like anything else.
+	PSP_RequestBoot(request);
+	return true;
+}
+
+bool __KernelExitToVSH(MIPSState *mips) {
+	// Normally the XMB launched this game by booting it, so it boots the XMB again.
+	const std::optional<VSHLaunch> &launchedFromVSH = PSP_CoreParameter().launchedFromVSH;
+	if (launchedFromVSH) {
+		BootRequest request;
+		request.fileToStart = launchedFromVSH->vshmain;
+		request.mountIso = __UmdGetPath();
+		request.vshmainArgs = VshmainReturnArgs(launchedFromVSH->vshmainArgs);
+		PSP_RequestBoot(request);
+		__KernelSwitchOffThread("back to the XMB");
+		return true;
+	}
+
+	// Otherwise it's something the XMB loaded in place, under its own session. The XMB itself
+	// exiting (power off) still ends the session.
+	if (PSP_CoreParameter().fileToStart.GetFilename() != "vshmain.prx" || g_runningVSH) {
+		return false;
+	}
+	std::string error_string;
+	const char *vshmain = "flash0:/vsh/module/vshmain.prx";
+	std::vector<uint8_t> fileData;
+	if (pspFileSystem.ReadEntireFile(vshmain, fileData) < 0) {
+		ERROR_LOG(Log::sceModule, "Couldn't return to the VSH: no %s", vshmain);
+		return false;
+	}
+	std::vector<u8> args = VshmainReturnArgs(g_vshmainArgs);
+	INFO_LOG(Log::sceModule, "Back to the VSH with %d bytes of vshmain args", (int)args.size());
+	if (!__KernelLoadExecFromPtr(mips, fileData.data(), fileData.size(), vshmain, 0, &error_string, args.empty() ? nullptr : &args)) {
+		ERROR_LOG(Log::sceModule, "Couldn't return to the VSH: %s", error_string.c_str());
+		return false;
+	}
+	if (gpu) {
+		gpu->Reinitialize();
+	}
+	return true;
+}
+
 
 // What sceKernelLoadModule does once the file has been read: decrypt the module, place it in memory
 // and link it. Returns the module's UID or an error. Logs directly rather than through hleLog*,
@@ -2577,7 +3248,7 @@ static u32 KernelLoadModuleFromData(const char *name, std::vector<uint8_t> &file
 // as a module.
 static u32 KernelLoadModuleFromFile(const char *name, u32 flags, const SceKernelLMOption *lmoption, bool *tryLoadExec) {
 	std::vector<uint8_t> fileData;
-	if (pspFileSystem.ReadEntireFile(name, fileData) < 0) {
+	if (!ReadArkFlash0Override(name, fileData) && pspFileSystem.ReadEntireFile(name, fileData) < 0) {
 		ERROR_LOG(Log::Loader, "sceKernelLoadModule(%s): file does not exist", name);
 		return SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
 	}
@@ -2627,7 +3298,12 @@ static u32 KernelLoadModuleFromData(const char *name, std::vector<uint8_t> &file
 	u32 magic;
 	u32 error;
 	std::string error_string;
+	if (lmoption && lmoption->mpidtext == 5) {
+		INFO_LOG(Log::Loader, "LLE utility: loading %s into the volatile partition", name);
+		g_elfAllocatorOverride = &volatileMemory;
+	}
 	module = __KernelLoadELFFromPtr(fileData.data(), fileData.size(), 0, lmoption ? lmoption->position == PSP_SMEM_High : false, &error_string, &magic, name, error, havePrxSeed ? prxSeed : secureId, fuseId);
+	g_elfAllocatorOverride = nullptr;
 
 	if (!module) {
 		if (magic == 0x46535000) {
@@ -2656,7 +3332,7 @@ static u32 KernelLoadModuleFromData(const char *name, std::vector<uint8_t> &file
 	return module->GetUID();
 }
 
-u32 sceKernelLoadModule(const char *name, u32 flags, u32 optionAddr) {
+u32 sceKernelLoadModule(MIPSState *mips, const char *name, u32 flags, u32 optionAddr) {
 	if (!name) {
 		return hleLogError(Log::Loader, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad filename");
 	}
@@ -2689,6 +3365,11 @@ u32 sceKernelLoadModule(const char *name, u32 flags, u32 optionAddr) {
 	}
 
 	PSPFileInfo info = pspFileSystem.GetFileInfo(name);
+	u32 arkModuleSize;
+	if (IsArkFlash0Override(name, &arkModuleSize)) {
+		info.exists = true;
+		info.size = arkModuleSize;
+	}
 	if (!info.exists) {
 		const u32 error = hleLogError(Log::Loader, SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND, "file does not exist");
 		return hleDelayResult(error, "module loaded", 500);
@@ -2717,7 +3398,7 @@ u32 sceKernelLoadModule(const char *name, u32 flags, u32 optionAddr) {
 			ERROR_LOG_REPORT(Log::Loader, "sceKernelLoadModule(%s): invalid position (fixed)", name);
 			return hleDelayResult(SCE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED, "module loaded", 500);
 		}
-		WARN_LOG_REPORT(Log::Loader, "sceKernelLoadModule: unsupported options size=%08x, flags=%08x, pos=%d, access=%d, data=%d, text=%d", lmoption->size, lmoption->flags, lmoption->position, lmoption->access, lmoption->mpiddata, lmoption->mpidtext);
+		WARN_LOG(Log::Loader, "sceKernelLoadModule: unsupported options size=%08x, flags=%08x, pos=%d, access=%d, data=%d, text=%d", lmoption->size, lmoption->flags, lmoption->position, lmoption->access, lmoption->mpiddata, lmoption->mpidtext);
 	}
 
 	// Opening and reading the file, then about 1ms plus 30us per KB of loader work, the caller waiting
@@ -2761,7 +3442,7 @@ u32 sceKernelLoadModule(const char *name, u32 flags, u32 optionAddr) {
 		if (gpu) {
 			gpu->Reinitialize();
 		}
-		return __KernelLoadExec(currentMIPS, safeName.c_str(), 0, &error_string);
+		return __KernelLoadExec(mips, safeName.c_str(), 0, &error_string);
 	}
 	return hleDelayResult(hleNoLog(result), "module loaded", loadUs);
 }
@@ -2789,10 +3470,10 @@ static void __KernelLoadModuleDone(u64 userdata, int cyclesLate) {
 	__KernelReSchedule("module loaded");
 }
 
-static u32 sceKernelLoadModuleNpDrm(const char *name, u32 flags, u32 optionAddr) {
+static u32 sceKernelLoadModuleNpDrm(MIPSState *mips, const char *name, u32 flags, u32 optionAddr) {
 	// Just forward it, same parameters so the logging will make sense. The NPDRM EDAT wrapper these
 	// modules carry is stepped over in there, since that's keyed off the file's own magic.
-	return sceKernelLoadModule(name, flags, optionAddr);
+	return sceKernelLoadModule(mips, name, flags, optionAddr);
 }
 
 // The only thread attributes a SceKernelSMOption may carry (VFPU, SCRATCH_SRAM and 0x00F00000).
@@ -2800,6 +3481,23 @@ static const u32 SM_OPTION_ATTR_MASK = 0x00F06000;
 
 // What sceKernelStartModule, sceKernelStopModule and the self-stop calls check in their option
 // before anything else.
+// Loaded modules have no status of their own here (it stays 0), so anything before STARTING is one.
+static bool IsModuleLoadedNotStarted(const PSPModule *module) {
+	return module->nm.status < MODULE_STATUS_STARTING;
+}
+
+// What stopping a module that isn't started returns (modules/startresult).
+static u32 ModuleStopStateError(const PSPModule *module) {
+	if (IsModuleLoadedNotStarted(module)) {
+		return SCE_KERNEL_ERROR_NOT_STARTED;
+	} else if (module->nm.status == MODULE_STATUS_STOPPED) {
+		return SCE_KERNEL_ERROR_ALREADY_STOPPED;
+	} else if (module->nm.status == MODULE_STATUS_STOPPING) {
+		return SCE_KERNEL_ERROR_ALREADY_STOPPING;
+	}
+	return SCE_KERNEL_ERROR_ERROR;
+}
+
 static int ValidateSMOption(const SceKernelSMOption *option) {
 	if ((u32)(sceKernelGetCompiledSdkVersion() & 0xFFFF0000) > 0x0207FFFF && option->size != sizeof(SceKernelSMOption)) {
 		return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
@@ -2872,16 +3570,305 @@ static int ResolveModuleThreadParams(const PSPModule *module, u32 priority, u32 
 // Utawarerumono Portable's run as the game's EBOOT loader and hook module startup through this to
 // patch each module (e.g. the Exillusion engine's JIS table) before it starts. NID and behavior
 // per JPCSP's SystemCtrlForKernel module and its sceKernelLoadModuleDisc commit.
-static u32 sctrlHENSetStartModuleHandler(u32 handlerAddr) {
+// A custom-firmware loader registered a start-module handler (sctrlHENSetStartModuleHandler).
+// Run it just before module_start with a pointer to the module's native struct, from a
+// trampoline the way the CFW and JPCSP's ModuleMgrForUser do. It goes in the unused lower
+// part of the thread's k0 exception-scratch area: above the initial stack pointer (so the
+// handler's own frames can't reach it) and below the fields FillStack wrote at k0 + 0xC0.
+// The thread mustn't have run yet.
+static void InstallStartModuleHandlerCall(PSPModule *module, SceUID threadID, u32 entryAddr = 0) {
+	if (g_startModuleHandler == 0 || !module->modulePtr.IsValid()) {
+		return;
+	}
+	u32 threadError;
+	PSPThread *startThread = kernelObjects.Get<PSPThread>(threadID, threadError);
+	u32 k0 = startThread ? startThread->context.r[MIPS_REG_K0] : 0;
+	if (!startThread || !Memory::IsValidRange(k0 + 0x80, 0x30)) {
+		return;
+	}
+	if (entryAddr == 0) {
+		entryAddr = startThread->context.pc;
+	}
+	u32 tramp = k0 + 0x80;
+	// Split the module struct pointer into LUI/ADDIU halves (ADDIU sign-extends).
+	const u32 modPtr = module->modulePtr.ptr;
+	s32 lo = (s16)(modPtr & 0xFFFF);
+	u32 hi = ((u32)(modPtr - lo)) >> 16;
+	Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_SP, MIPS_REG_SP, -16), tramp + 0x00);
+	Memory::WriteUnchecked_U32(0xAC000000 | (MIPS_REG_A0 << 16) | (MIPS_REG_SP << 21) | 0x0, tramp + 0x04);  // sw a0, 0(sp)
+	Memory::WriteUnchecked_U32(0xAC000000 | (MIPS_REG_A1 << 16) | (MIPS_REG_SP << 21) | 0x4, tramp + 0x08);  // sw a1, 4(sp)
+	Memory::WriteUnchecked_U32(0xAC000000 | (MIPS_REG_RA << 16) | (MIPS_REG_SP << 21) | 0x8, tramp + 0x0C);  // sw ra, 8(sp)
+	Memory::WriteUnchecked_U32(MIPS_MAKE_LUI(MIPS_REG_A0, hi), tramp + 0x10);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_JAL(g_startModuleHandler), tramp + 0x14);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_A0, MIPS_REG_A0, lo & 0xFFFF), tramp + 0x18);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_LW(MIPS_REG_A0, MIPS_REG_SP, 0), tramp + 0x1C);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_LW(MIPS_REG_A1, MIPS_REG_SP, 4), tramp + 0x20);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_LW(MIPS_REG_RA, MIPS_REG_SP, 8), tramp + 0x24);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_J(entryAddr), tramp + 0x28);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_SP, MIPS_REG_SP, 16), tramp + 0x2C);
+	// Thread stacks get reused, so an older trampoline may already be compiled here.
+	currentMIPS->InvalidateICacheRangeDeferred(tramp, 0x30);
+	NotifyMemInfo(MemBlockFlags::WRITE, tramp, 0x30, "ModuleStartTrampoline");
+	startThread->context.pc = tramp;
+	startThread->nt.entrypoint = tramp;
+	DEBUG_LOG(Log::sceModule, "Installed start module handler %08x for %s (module struct %08x) at %08x", g_startModuleHandler, module->nm.name, modPtr, tramp);
+}
+
+u32 sctrlHENSetStartModuleHandler(u32 handlerAddr) {
 	u32 previous = g_startModuleHandler;
 	g_startModuleHandler = handlerAddr;
+
+	// The main module's thread is made before anything it loads can register a handler. On the
+	// VSH that's vsh_module, which ARK's vshctrl (and ARK-5's XMB Control) patch, and which hasn't
+	// started yet when they register: the shell's kernel modules start first. Each registration
+	// redoes its trampoline, so it calls the newest handler, which calls the ones before it.
+	// A thread's saved context is stale while it runs, so the main thread registering one itself
+	// (a game's loader EBOOT) has started, whatever its context says.
+	u32 error;
+	PSPModule *mainModule = kernelObjects.Get<PSPModule>(g_mainModuleThreadModule, error);
+	PSPThread *mainThread = g_mainModuleThread && g_mainModuleThread != __KernelGetCurThread() ? kernelObjects.Get<PSPThread>(g_mainModuleThread, error) : nullptr;
+	if (handlerAddr && mainModule && mainThread && mainThread->context.pc == mainThread->nt.entrypoint &&
+		mainThread->nt.status != THREADSTATUS_DORMANT && mainModule->nm.status == MODULE_STATUS_STARTED) {
+		if (g_mainModuleEntry == 0) {
+			g_mainModuleEntry = mainThread->context.pc;
+		}
+		InstallStartModuleHandlerCall(mainModule, g_mainModuleThread, g_mainModuleEntry);
+		INFO_LOG(Log::sceModule, "sctrlHENSetStartModuleHandler: %s hasn't run yet, so it gets the handler too", mainModule->GetName());
+	} else {
+		// It has run (or there's none), so no later handler gets it.
+		g_mainModuleThread = 0;
+	}
 	return hleLogInfo(Log::sceModule, previous, "handler %08x", handlerAddr);
 }
 
 // NID 0x78E46415, per JPCSP's SystemCtrlForKernel. Imported by CLANNAD's chfont.prx to look up
 // a driver by name; since no real driver patching is done, always report it as found.
-static u32 sctrlHENFindDriver(const char *drvname) {
+u32 sctrlHENFindDriver(const char *drvname) {
 	return hleLogInfo(Log::sceModule, 0, "driver %s", drvname ? drvname : "(null)");
+}
+
+// The custom firmware's lookup of a loaded module's export, by module and library name (either may
+// be left out) and NID.
+// A stub that makes the syscall for an HLE function, which CFW modules can call: functions we HLE
+// have no address (ARK's vshctrl wraps sceCtrlReadBufferPositive through one). 0 if none.
+static u32 HLEFunctionStub(const char *libraryName, u32 nid) {
+	for (const FuncSymbolImport &stub : g_hleFunctionStubs) {
+		if (stub.nid == nid && !strncmp(stub.moduleName, libraryName, KERNELOBJECT_MAX_NAME_LENGTH)) {
+			return stub.stubAddr;
+		}
+	}
+	u32 stubSize = 8;
+	const u32 stubAddr = kernelMemory.Alloc(stubSize, false, "CFW HLE stub");
+	if (stubAddr == (u32)-1 || !WriteHLESyscall(libraryName, nid, stubAddr)) {
+		return 0;
+	}
+	FuncSymbolImport stub{};
+	truncate_cpy(stub.moduleName, libraryName);
+	stub.nid = nid;
+	stub.stubAddr = stubAddr;
+	g_hleFunctionStubs.push_back(stub);
+	currentMIPS->InvalidateICacheRangeDeferred(stubAddr, 8);
+	return stubAddr;
+}
+
+u32 sctrlHENFindFunction(const char *moduleName, const char *libraryName, u32 nid) {
+	// A few firmware driver functions wait on hardware we don't emulate. A CFW gets ours instead.
+	if (const char *hleLibrary = libraryName ? __SystemCtrlHardwareLibrary(libraryName, nid) : nullptr) {
+		const u32 stub = HLEFunctionStub(hleLibrary, nid);
+		return hleLogDebug(Log::sceModule, stub, "%s instead", hleLibrary);
+	}
+
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (!module || (moduleName && strcmp(module->GetName(), moduleName) != 0)) {
+			continue;
+		}
+		for (const FuncSymbolExport &func : module->exportedFuncs) {
+			if (func.nid == nid && (!libraryName || strcmp(func.moduleName, libraryName) == 0)) {
+				return hleLogDebug(Log::sceModule, func.symAddr);
+			}
+		}
+	}
+
+	// The module name is the firmware's, which HLE doesn't go by - the library is what matters.
+	if (libraryName && GetHLEFunc(libraryName, nid)) {
+		if (const u32 stub = HLEFunctionStub(libraryName, nid)) {
+			return hleLogDebug(Log::sceModule, stub, "HLE stub");
+		}
+	}
+	return hleLogWarning(Log::sceModule, 0, "not found");
+}
+
+// Adds (or replaces) a redirect of a function's user-mode imports (or with allModes, all of them),
+// and applies it to the modules loaded so far. Returns how many imports it rewrote.
+static int RedirectImports(const char *moduleName, u32 nid, u32 newAddr, bool allModes) {
+	FuncSymbolImport redirect{};
+	truncate_cpy(redirect.moduleName, moduleName);
+	redirect.nid = nid;
+	redirect.stubAddr = newAddr;
+	std::vector<FuncSymbolImport> &redirects = allModes ? g_hijackRedirects : g_syscallRedirects;
+	redirects.erase(std::remove_if(redirects.begin(), redirects.end(), [&](const FuncSymbolImport &r) {
+		return r.nid == nid && !strncmp(r.moduleName, redirect.moduleName, KERNELOBJECT_MAX_NAME_LENGTH);
+	}), redirects.end());
+	redirects.push_back(redirect);
+
+	int count = 0;
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (!module) {
+			continue;
+		}
+		for (const FuncSymbolImport &import : module->importedFuncs) {
+			if (import.nid == nid && !strncmp(import.moduleName, redirect.moduleName, KERNELOBJECT_MAX_NAME_LENGTH) &&
+				(allModes || IsUserModeStub(import.stubAddr)) && g_hookedImportStubs.find(import.stubAddr) == g_hookedImportStubs.end()) {
+				if (allModes && IsUserModeStub(import.stubAddr) && FindRedirect(g_syscallRedirects, moduleName, nid)) {
+					continue;
+				}
+				INFO_LOG(Log::sceModule, "%s's import of %s/%08x goes to %08x", module->GetName(), moduleName, nid, newAddr);
+				WriteFuncStub(import.stubAddr, newAddr);
+				currentMIPS->InvalidateICacheRangeDeferred(import.stubAddr, 8);
+				count++;
+			}
+		}
+	}
+	return count;
+}
+
+// ARK's vshctrl doesn't only hook sceIoOpen's imports: it follows its own import stub into
+// IoFileMgr, takes the function's first jal as the open proper, and points it at a hook of its own
+// (which notes paths opened with flag 0x40000000, then calls on). An HLE function has no code to
+// follow, so it gets a body in kernel memory with the same shape, which every import of it goes
+// through as all callers go through the real one:
+//   addiu sp, sp, -16 / sw ra, 0(sp) / jal <syscall stub> / nop / lw ra, 0(sp) / jr ra / addiu sp, sp, 16
+// The jal leaves every argument register alone, as the hook does.
+static void InstallHLEFunctionBody(const char *userLibrary, const char *kernelLibrary, u32 nid) {
+	const u32 inner = HLEFunctionStub(userLibrary, nid);
+	u32 size = 7 * 4;
+	const u32 body = inner ? kernelMemory.Alloc(size, false, "CFW HLE body") : (u32)-1;
+	if (body == (u32)-1) {
+		WARN_LOG(Log::sceModule, "Couldn't make a body for %s/%08x", userLibrary, nid);
+		return;
+	}
+	Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_SP, MIPS_REG_SP, -16), body + 0x00);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_SW(MIPS_REG_RA, MIPS_REG_SP, 0), body + 0x04);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_JAL(inner), body + 0x08);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_NOP(), body + 0x0C);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_LW(MIPS_REG_RA, MIPS_REG_SP, 0), body + 0x10);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_JR_RA(), body + 0x14);
+	Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_SP, MIPS_REG_SP, 16), body + 0x18);
+	currentMIPS->InvalidateICacheRangeDeferred(body, size);
+	NotifyMemInfo(MemBlockFlags::WRITE, body, size, "CFW HLE body");
+	const int count = RedirectImports(userLibrary, nid, body, true) + RedirectImports(kernelLibrary, nid, body, true);
+	INFO_LOG(Log::sceModule, "%s/%08x has a body at %08x (%d imports so far)", userLibrary, nid, body, count);
+}
+
+// Imports that firmware code makes from inside an export we HLE. Callers of the export get our
+// implementation and never run that code, so hooking the import means hooking the export.
+static const struct {
+	const char *module;
+	const char *library;
+	u32 nid;
+	const char *exportLibrary;
+	u32 exportNid;
+} g_importsInsideHLEExports[] = {
+	// vshCtrlReadBufferPositive, the XMB's way to read the pad. ARK-4 hooks it for its VSH menu.
+	{ "sceVshBridge_Driver", "sceCtrl_driver", 0xBE30CED0, "sceVshBridge", 0xC6395C03 },
+};
+
+bool __KernelHijackHLEFunction(u32 stubAddr, u32 newAddr) {
+	for (const FuncSymbolImport &stub : g_hleFunctionStubs) {
+		if ((stub.stubAddr & 0x3FFFFFFF) == (stubAddr & 0x3FFFFFFF)) {
+			const int count = RedirectImports(stub.moduleName, stub.nid, newAddr, true);
+			INFO_LOG(Log::sceModule, "%s/%08x is HLE, so its imports go to %08x (%d so far)", stub.moduleName, stub.nid, newAddr, count);
+			return true;
+		}
+	}
+	return false;
+}
+
+static PSPModule *FindModuleByNativePtr(u32 modPtr) {
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (module && module->modulePtr.ptr != 0 && (module->modulePtr.ptr & 0x3FFFFFFF) == (modPtr & 0x3FFFFFFF)) {
+			return module;
+		}
+	}
+	return nullptr;
+}
+
+// Points one of a module's imports somewhere else: func, or for func <= 0xFFFF a stub returning
+// that value (ARK-4 systemctrl's hooknids.c). The real one uses a syscall where a user module's
+// import goes to kernel code, which only matters for privileges - a jump does the same here.
+int sctrlHookImportByNID(u32 modPtr, const char *library, u32 nid, u32 func) {
+	PSPModule *module = modPtr ? FindModuleByNativePtr(modPtr) : nullptr;
+	if (!module || !library) {
+		return hleLogError(Log::sceModule, -1, "bad module or library");
+	}
+	for (const auto &inside : g_importsInsideHLEExports) {
+		if (func > 0xFFFF && inside.nid == nid && !strcmp(inside.library, library) && !strcmp(inside.module, module->GetName())) {
+			const int count = RedirectImports(inside.exportLibrary, inside.exportNid, func, false);
+			INFO_LOG(Log::sceModule, "sctrlHookImportByNID: %s/%08x is inside HLE, so %s/%08x goes to %08x (%d imports so far)", library, nid, inside.exportLibrary, inside.exportNid, func, count);
+		}
+	}
+	for (const FuncSymbolImport &import : module->importedFuncs) {
+		if (import.nid != nid || strncmp(import.moduleName, library, KERNELOBJECT_MAX_NAME_LENGTH) != 0) {
+			continue;
+		}
+		if (!Memory::IsValid4AlignedRange(import.stubAddr, 8) || (func > 0xFFFF && !Memory::IsValid4AlignedAddress(func))) {
+			return hleLogError(Log::sceModule, -1, "bad stub or target");
+		}
+		if (func <= 0xFFFF) {
+			Memory::WriteUnchecked_U32(MIPS_MAKE_JR_RA(), import.stubAddr);
+			Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_V0, MIPS_REG_ZERO, func), import.stubAddr + 4);  // li v0, func (as ARK does)
+		} else {
+			WriteFuncStub(import.stubAddr, func);
+		}
+		g_hookedImportStubs[import.stubAddr] = Memory::ReadUnchecked_U32(import.stubAddr);
+		currentMIPS->InvalidateICacheRangeDeferred(import.stubAddr, 8);
+		return hleLogInfo(Log::sceModule, 0, "%s now goes to %08x", module->GetName(), func);
+	}
+	// ARK would try its table of NIDs that changed between firmware versions here.
+	return hleLogWarning(Log::sceModule, -2, "%s doesn't import it", module->GetName());
+}
+
+// Redirects every user-mode call of the function at addr - a module's export, or one of our
+// stubs from sctrlHENFindFunction - to newAddr, now and for modules loaded later.
+void sctrlHENPatchSyscall(u32 addr, u32 newAddr) {
+	FuncSymbolImport redirect{};
+	bool found = false;
+	for (const FuncSymbolImport &stub : g_hleFunctionStubs) {
+		if ((stub.stubAddr & 0x3FFFFFFF) == (addr & 0x3FFFFFFF)) {
+			redirect = stub;
+			found = true;
+			break;
+		}
+	}
+	u32 error;
+	for (auto it = loadedModules.begin(); !found && addr != 0 && it != loadedModules.end(); ++it) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(*it, error);
+		if (!module) {
+			continue;
+		}
+		for (const FuncSymbolExport &func : module->exportedFuncs) {
+			if ((func.symAddr & 0x3FFFFFFF) == (addr & 0x3FFFFFFF)) {
+				truncate_cpy(redirect.moduleName, func.moduleName);
+				redirect.nid = func.nid;
+				found = true;
+				break;
+			}
+		}
+	}
+	if (!found || !Memory::IsValid4AlignedAddress(newAddr)) {
+		WARN_LOG(Log::sceModule, "sctrlHENPatchSyscall(%08x, %08x): no function there", addr, newAddr);
+		hleNoLogVoid();
+		return;
+	}
+	const int count = RedirectImports(redirect.moduleName, redirect.nid, newAddr, false);
+	INFO_LOG(Log::sceModule, "sctrlHENPatchSyscall: %s/%08x now goes to %08x (%d imports so far)", redirect.moduleName, redirect.nid, newAddr, count);
+	hleNoLogVoid();
 }
 
 int __KernelStartModule(SceUID moduleId, u32 argsize, u32 argAddr, u32 returnValueAddr, SceKernelSMOption *smoption, bool *needsWait) {
@@ -2914,41 +3901,7 @@ int __KernelStartModule(SceUID moduleId, u32 argsize, u32 argAddr, u32 returnVal
 		__KernelStartThreadValidate(threadID, argsize, argAddr);
 		__KernelSetThreadRA(threadID, NID_MODULERETURN);
 
-		if (g_startModuleHandler != 0 && module->modulePtr.IsValid()) {
-			// A custom-firmware loader registered a start-module handler (sctrlHENSetStartModuleHandler).
-			// Run it just before module_start with a pointer to the module's native struct, from a
-			// trampoline the way the CFW and JPCSP's ModuleMgrForUser do. It goes in the unused lower
-			// part of the thread's k0 exception-scratch area: above the initial stack pointer (so the
-			// handler's own frames can't reach it) and below the fields FillStack wrote at k0 + 0xC0.
-			u32 threadError;
-			PSPThread *startThread = kernelObjects.Get<PSPThread>(threadID, threadError);
-			u32 k0 = startThread ? startThread->context.r[MIPS_REG_K0] : 0;
-			if (startThread && Memory::IsValidRange(k0 + 0x80, 0x30)) {
-				u32 tramp = k0 + 0x80;
-				// Split the module struct pointer into LUI/ADDIU halves (ADDIU sign-extends).
-				const u32 modPtr = module->modulePtr.ptr;
-				s32 lo = (s16)(modPtr & 0xFFFF);
-				u32 hi = ((u32)(modPtr - lo)) >> 16;
-				Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_SP, MIPS_REG_SP, -16), tramp + 0x00);
-				Memory::WriteUnchecked_U32(0xAC000000 | (MIPS_REG_A0 << 16) | (MIPS_REG_SP << 21) | 0x0, tramp + 0x04);  // sw a0, 0(sp)
-				Memory::WriteUnchecked_U32(0xAC000000 | (MIPS_REG_A1 << 16) | (MIPS_REG_SP << 21) | 0x4, tramp + 0x08);  // sw a1, 4(sp)
-				Memory::WriteUnchecked_U32(0xAC000000 | (MIPS_REG_RA << 16) | (MIPS_REG_SP << 21) | 0x8, tramp + 0x0C);  // sw ra, 8(sp)
-				Memory::WriteUnchecked_U32(MIPS_MAKE_LUI(MIPS_REG_A0, hi), tramp + 0x10);
-				Memory::WriteUnchecked_U32(MIPS_MAKE_JAL(g_startModuleHandler), tramp + 0x14);
-				Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_A0, MIPS_REG_A0, lo & 0xFFFF), tramp + 0x18);
-				Memory::WriteUnchecked_U32(MIPS_MAKE_LW(MIPS_REG_A0, MIPS_REG_SP, 0), tramp + 0x1C);
-				Memory::WriteUnchecked_U32(MIPS_MAKE_LW(MIPS_REG_A1, MIPS_REG_SP, 4), tramp + 0x20);
-				Memory::WriteUnchecked_U32(MIPS_MAKE_LW(MIPS_REG_RA, MIPS_REG_SP, 8), tramp + 0x24);
-				Memory::WriteUnchecked_U32(MIPS_MAKE_J(entryAddr), tramp + 0x28);
-				Memory::WriteUnchecked_U32(MIPS_MAKE_ADDIU(MIPS_REG_SP, MIPS_REG_SP, 16), tramp + 0x2C);
-				// Thread stacks get reused, so an older trampoline may already be compiled here.
-				currentMIPS->InvalidateICacheRangeDeferred(tramp, 0x30);
-				NotifyMemInfo(MemBlockFlags::WRITE, tramp, 0x30, "ModuleStartTrampoline");
-				startThread->context.pc = tramp;
-				startThread->nt.entrypoint = tramp;
-				DEBUG_LOG(Log::sceModule, "Installed start module handler %08x for %s (module struct %08x) at %08x", g_startModuleHandler, module->nm.name, modPtr, tramp);
-			}
-		}
+		InstallStartModuleHandlerCall(module, threadID);
 
 		if (needsWait) {
 			*needsWait = true;
@@ -2956,6 +3909,10 @@ int __KernelStartModule(SceUID moduleId, u32 argsize, u32 argAddr, u32 returnVal
 	} else if (entryAddr == 0 || entryAddr == (u32)-1) {
 		INFO_LOG(Log::sceModule, "__KernelStartModule(%d,asize=%08x,aptr=%08x,retptr=%08x): no entry address", moduleId, argsize, argAddr, returnValueAddr);
 		module->nm.status = MODULE_STATUS_STARTED;
+		// The status is still set to 0 (modules/nostart). R-Type Tactics gives up on its fonts otherwise.
+		if (returnValueAddr) {
+			Memory::WriteOrException_U32(0, returnValueAddr);
+		}
 	} else {
 		ERROR_LOG(Log::sceModule, "__KernelStartModule(%d,asize=%08x,aptr=%08x,retptr=%08x): invalid entry address", moduleId, argsize, argAddr, returnValueAddr);
 		return -1;
@@ -2980,10 +3937,9 @@ u32 sceKernelStartModule(u32 moduleId, u32 argsize, u32 argAddr, u32 returnValue
 		if (returnValueAddr)
 			Memory::WriteOrException_U32(0, returnValueAddr);
 		return hleLogInfo(Log::sceModule, moduleId, "Faked module");
-	} else if (module->nm.status == MODULE_STATUS_STARTED) {
-		// TODO: Maybe should be SCE_KERNEL_ERROR_ALREADY_STARTED, but I get SCE_KERNEL_ERROR_ERROR.
-		// But I also get crashes...
-		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ERROR);
+	} else if (!IsModuleLoadedNotStarted(module)) {
+		// Only a module that was never started can be, not a started or a stopped one (modules/startresult).
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ERROR, "module status %d", module->nm.status);
 	} else {
 		bool needsWait;
 		int ret = __KernelStartModule(moduleId, argsize, argAddr, returnValueAddr, smoption.PtrOrNull(), &needsWait);
@@ -3023,7 +3979,7 @@ static u32 sceKernelStopModule(u32 moduleId, u32 argSize, u32 argAddr, u32 retur
 		return hleLogInfo(Log::sceModule, 0, "faking");
 	}
 	if (module->nm.status != MODULE_STATUS_STARTED) {
-		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ALREADY_STOPPED, "already stopped");
+		return hleLogError(Log::sceModule, ModuleStopStateError(module), "module status %d", module->nm.status);
 	}
 
 	u32 stopFunc = module->nm.module_stop_func;
@@ -3059,6 +4015,10 @@ static u32 sceKernelUnloadModule(u32 moduleId) {
 	PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
 	if (!module)
 		return hleDelayResult(hleLogError(Log::sceModule, error), "module unloaded", 150);
+	// A started module (or one starting or stopping) has to be stopped first (modules/startresult).
+	if (!module->isFake && !IsModuleLoadedNotStarted(module) && module->nm.status != MODULE_STATUS_STOPPED) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_NOT_REMOVABLE, "module status %d", module->nm.status);
+	}
 
 	module->Cleanup();
 	kernelObjects.Destroy<PSPModule>(moduleId);
@@ -3067,7 +4027,50 @@ static u32 sceKernelUnloadModule(u32 moduleId) {
 	return __KernelBusyDelayResult(hleLogDebug(Log::sceModule, moduleId), (int)usToCycles(400), "module unloaded");
 }
 
-u32 __KernelStopUnloadSelfModuleWithOrWithoutStatus(u32 exitCode, u32 argSize, u32 argp, u32 statusAddr, u32 optionAddr, bool WithStatus) {
+// The module an address belongs to. The range starts at the text and is as long as the text, data
+// and bss sizes together, which leaves out any alignment gap before the data, so the end of the
+// data or bss may not count (modules/selfunload).
+static PSPModule *FindModuleByAddress(u32 addr) {
+	PSPModule *found = nullptr;
+	kernelObjects.Iterate<PSPModule>([&](int id, PSPModule *module) -> bool {
+		const NativeModule &nm = module->nm;
+		const u32 size = nm.text_size + nm.data_size + nm.bss_size;
+		if (nm.text_addr != 0 && addr >= nm.text_addr && addr - nm.text_addr < size) {
+			found = module;
+			return false;
+		}
+		return true;
+	});
+	return found;
+}
+
+// "The caller's module" is the one the return address is in, not the thread's (modules/selfunload).
+static SceUID GetCallerModuleId() {
+	PSPModule *module = FindModuleByAddress(currentMIPS->r[MIPS_REG_RA]);
+	if (module) {
+		return module->GetUID();
+	}
+	// Can't happen on hardware, where all code is in some module.
+	WARN_LOG(Log::sceModule, "Caller at %08x isn't in a module, using the thread's", currentMIPS->r[MIPS_REG_RA]);
+	return __KernelGetCurThreadModuleId();
+}
+
+// A user caller can't pass kernel addresses.
+static bool IsUserKernelAddress(u32 addr) {
+	return (addr & 0x80000000) != 0 && !__KernelCurThreadIsKernelMode();
+}
+
+static bool IsUserKernelRange(u32 addr, u32 size) {
+	return ((addr | size | (addr + size)) & 0x80000000) != 0 && !__KernelCurThreadIsKernelMode();
+}
+
+static u32 __KernelStopUnloadSelfModule(u32 exitCode, u32 argSize, u32 argp, u32 statusAddr, u32 optionAddr) {
+	if (__IsInInterrupt()) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "in interrupt");
+	}
+	if ((argp != 0 && IsUserKernelRange(argp, argSize)) || (statusAddr != 0 && IsUserKernelRange(statusAddr, 4)) || (optionAddr != 0 && IsUserKernelRange(optionAddr, sizeof(SceKernelSMOption)))) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad pointer");
+	}
 	auto smoption = PSPPointer<SceKernelSMOption>::Create(optionAddr);
 	if (smoption.IsValid()) {
 		int result = ValidateSMOption(smoption.PtrOrNull());
@@ -3076,85 +4079,64 @@ u32 __KernelStopUnloadSelfModuleWithOrWithoutStatus(u32 exitCode, u32 argSize, u
 		}
 	}
 
-	if (loadedModules.size() > 1) {
-		if (WithStatus) {
-			ERROR_LOG_REPORT(Log::sceModule, "UNIMPL sceKernelStopUnloadSelfModuleWithStatus(%08x, %08x, %08x, %08x, %08x): game may have crashed", exitCode, argSize, argp, statusAddr, optionAddr);
-		} else {
-			// NOTE: The previous "may have crashed" message is not accurate, Splinter Cell Essentials uses this normally when leaving/entering in-game.
-			// We should not report this.
-			WARN_LOG(Log::sceModule, "sceKernelSelfStopUnloadModule(%08x, %08x, %08x)", exitCode, argSize, argp);
-		}
-		SceUID moduleID = __KernelGetCurThreadModuleId();
-		// TODO: In a lot of cases (even for errors), this should resched.  Needs testing.
-
-		u32 error;
-		PSPModule *module = kernelObjects.Get<PSPModule>(moduleID, error);
-		if (!module) {
-			if (WithStatus)
-				ERROR_LOG(Log::sceModule, "sceKernelStopUnloadSelfModuleWithStatus(%08x, %08x, %08x, %08x, %08x): invalid module id", exitCode, argSize, argp, statusAddr, optionAddr);
-			else
-				ERROR_LOG(Log::sceModule, "sceKernelSelfStopUnloadModule(%08x, %08x, %08x): invalid module id", exitCode, argSize, argp);
-			return error;
-		}
-
-		u32 stopFunc = module->nm.module_stop_func;
-		if (Memory::IsValidAddress(stopFunc)) {
-			ModuleThreadParams params;
-			int result = ResolveModuleThreadParams(module, module->nm.module_stop_thread_priority, module->nm.module_stop_thread_stacksize, module->nm.module_stop_thread_attr, smoption.PtrOrNull(), params);
-			if (result < 0) {
-				return hleLogError(Log::sceModule, result, "bad stack partition");
-			}
-			SceUID threadID = __KernelCreateThread(module->nm.name, moduleID, stopFunc, params.priority, params.stacksize, params.attr, 0, (module->nm.attribute & 0x1000) != 0, nullptr, params.stackAllocator);
-			if (threadID < 0) {
-				return hleLogError(Log::sceModule, threadID, "couldn't create stop thread");
-			}
-			__KernelStartThreadValidate(threadID, argSize, argp);
-			__KernelSetThreadRA(threadID, NID_MODULERETURN);
-			__KernelWaitCurThread(WAITTYPE_MODULE, moduleID, 1, 0, false, "unloadstopped module");
-
-			const ModuleWaitingThread mwt = {__KernelGetCurThread(), statusAddr};
-			module->nm.status = MODULE_STATUS_UNLOADING;
-			module->waitingThreads.push_back(mwt);
-		} else if (stopFunc == 0) {
-			if (WithStatus)
-				INFO_LOG(Log::sceModule, "sceKernelStopUnloadSelfModuleWithStatus(%08x, %08x, %08x, %08x, %08x): no stop func", exitCode, argSize, argp, statusAddr, optionAddr);
-			else
-				INFO_LOG(Log::sceModule, "sceKernelSelfStopUnloadModule(%08x, %08x, %08x): no stop func", exitCode, argSize, argp);
-			hleCall(ThreadManForKernel, int, sceKernelExitDeleteThread, exitCode);
-			module->Cleanup();
-			kernelObjects.Destroy<PSPModule>(moduleID);
-		} else {
-			if (WithStatus)
-				ERROR_LOG_REPORT(Log::sceModule, "sceKernelStopUnloadSelfModuleWithStatus(%08x, %08x, %08x, %08x, %08x): bad stop func address", exitCode, argSize, argp, statusAddr, optionAddr);
-			else
-				ERROR_LOG_REPORT(Log::sceModule, "sceKernelSelfStopUnloadModule(%08x, %08x, %08x): bad stop func address", exitCode, argSize, argp);
-			hleCall(ThreadManForKernel, int, sceKernelExitDeleteThread, exitCode);
-			module->Cleanup();
-			kernelObjects.Destroy<PSPModule>(moduleID);
-		}
-	} else {
-		if (WithStatus)
-			ERROR_LOG_REPORT(Log::sceModule, "UNIMPL sceKernelStopUnloadSelfModuleWithStatus(%08x, %08x, %08x, %08x, %08x): game has likely crashed", exitCode, argSize, argp, statusAddr, optionAddr);
-		else
-			ERROR_LOG_REPORT(Log::sceModule, "UNIMPL sceKernelSelfStopUnloadModule(%08x, %08x, %08x): game has likely crashed", exitCode, argSize, argp);
+	SceUID moduleID = GetCallerModuleId();
+	u32 error;
+	PSPModule *module = kernelObjects.Get<PSPModule>(moduleID, error);
+	if (!module || (module->nm.attribute & 1) != 0) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_CAN_NOT_STOP, "no module, or it can't be stopped");
+	}
+	if (module->nm.status != MODULE_STATUS_STARTED) {
+		return hleLogError(Log::sceModule, ModuleStopStateError(module), "module status %d", module->nm.status);
 	}
 
+	u32 stopFunc = module->nm.module_stop_func;
+	if (Memory::IsValid4AlignedAddress(stopFunc)) {
+		ModuleThreadParams params;
+		int result = ResolveModuleThreadParams(module, module->nm.module_stop_thread_priority, module->nm.module_stop_thread_stacksize, module->nm.module_stop_thread_attr, smoption.PtrOrNull(), params);
+		if (result < 0) {
+			return hleLogError(Log::sceModule, result, "bad stack partition");
+		}
+		SceUID threadID = __KernelCreateThread(module->nm.name, moduleID, stopFunc, params.priority, params.stacksize, params.attr, 0, (module->nm.attribute & 0x1000) != 0, nullptr, params.stackAllocator);
+		if (threadID < 0) {
+			return hleLogError(Log::sceModule, threadID, "couldn't create stop thread");
+		}
+		__KernelStartThreadValidate(threadID, argSize, argp);
+		__KernelSetThreadRA(threadID, NID_MODULERETURN);
+		// The wait value keeps the exit code until module_stop returns.
+		__KernelWaitCurThread(WAITTYPE_MODULE, moduleID, exitCode, 0, false, "unloadstopped module");
+
+		const ModuleWaitingThread mwt = {__KernelGetCurThread(), statusAddr};
+		module->nm.status = MODULE_STATUS_UNLOADING;
+		module->waitingThreads.push_back(mwt);
+		return hleLogDebug(Log::sceModule, 0);
+	}
+
+	// No module_stop: the module is unloaded and the thread exits right away.
+	INFO_LOG(Log::sceModule, "No stop func, unloading module %d", moduleID);
+	module->Cleanup();
+	kernelObjects.Destroy<PSPModule>(moduleID);
+	hleCall(ThreadManForKernel, int, sceKernelExitDeleteThread, exitCode);
 	return hleNoLog(0);
 }
 
+// Used in Tom Clancy's Splinter Cell Essentials, Ghost in the Shell Stand Alone Complex.
 static u32 sceKernelSelfStopUnloadModule(u32 exitCode, u32 argSize, u32 argp) {
-	// Used in Tom Clancy's Splinter Cell Essentials, Ghost in the Shell Stand Alone Complex
-	return __KernelStopUnloadSelfModuleWithOrWithoutStatus(exitCode, argSize, argp, 0, 0, false);
+	return __KernelStopUnloadSelfModule(exitCode, argSize, argp, 0, 0);
+}
+
+// No exit code here: the thread exits with 0.
+static u32 sceKernelStopUnloadSelfModule(u32 argSize, u32 argp, u32 statusAddr, u32 optionAddr) {
+	return __KernelStopUnloadSelfModule(0, argSize, argp, statusAddr, optionAddr);
 }
 
 static u32 sceKernelStopUnloadSelfModuleWithStatus(u32 exitCode, u32 argSize, u32 argp, u32 statusAddr, u32 optionAddr) {
-	return __KernelStopUnloadSelfModuleWithOrWithoutStatus(exitCode, argSize, argp, statusAddr, optionAddr, true);
+	return __KernelStopUnloadSelfModule(exitCode, argSize, argp, statusAddr, optionAddr);
 }
 
-void __KernelReturnFromModuleFunc() {
+void __KernelReturnFromModuleFunc(MIPSState *mips) {
 	// Return from the thread as normal.
 	hleSkipDeadbeef();
-	__KernelReturnFromThread();
+	__KernelReturnFromThread(mips);
 
 	SceUID leftModuleID = __KernelGetCurThreadModuleId();
 	SceUID leftThreadID = __KernelGetCurThread();
@@ -3176,22 +4158,53 @@ void __KernelReturnFromModuleFunc() {
 		return;
 	}
 
-	// We can't be starting and stopping at the same time, so no need to differentiate.
-	if (module->nm.status == MODULE_STATUS_STARTING)
-		module->nm.status = MODULE_STATUS_STARTED;
-	if (module->nm.status == MODULE_STATUS_STOPPING)
-		module->nm.status = MODULE_STATUS_STOPPED;
+	// What the start or stop call returns (modules/startresult). A nonzero module_start result
+	// gets rid of the module, and returns 0 for 1 (no resident) and the value itself otherwise.
+	// A nonzero module_stop result leaves the module started; 1 means it refused to stop. When
+	// stopping and unloading itself, other values refuse the unload instead (modules/selfunload).
+	u32 waitResult = 0;
+	bool deleteModule = false;
+	bool unloadedSelf = false;
+	if (module->nm.status == MODULE_STATUS_STARTING) {
+		if (exitStatus == 0) {
+			module->nm.status = MODULE_STATUS_STARTED;
+			waitResult = leftModuleID;
+		} else {
+			module->nm.status = MODULE_STATUS_STOPPED;
+			waitResult = exitStatus == 1 ? 0 : exitStatus;
+			deleteModule = true;
+		}
+	} else if (module->nm.status == MODULE_STATUS_STOPPING) {
+		if (exitStatus == 0) {
+			module->nm.status = MODULE_STATUS_STOPPED;
+		} else {
+			module->nm.status = MODULE_STATUS_STARTED;
+			waitResult = exitStatus == 1 ? SCE_KERNEL_ERROR_CAN_NOT_STOP : exitStatus;
+		}
+	} else if (module->nm.status == MODULE_STATUS_UNLOADING) {
+		if (exitStatus == 0) {
+			unloadedSelf = true;
+		} else {
+			module->nm.status = MODULE_STATUS_STARTED;
+			waitResult = exitStatus == 1 ? SCE_KERNEL_ERROR_CAN_NOT_STOP : SCE_KERNEL_ERROR_NOT_REMOVABLE;
+		}
+	}
 	for (auto it = module->waitingThreads.begin(), end = module->waitingThreads.end(); it < end; ++it) {
 		// Still waiting?
 		if (HLEKernel::VerifyWait(it->threadID, WAITTYPE_MODULE, leftModuleID))
 		{
-			if (module->nm.status == MODULE_STATUS_UNLOADING) {
-				// TODO: Maybe should maintain the exitCode?
-				hleCall(ThreadManForKernel, int, sceKernelTerminateDeleteThread, it->threadID);
+			if (it->statusPtr != 0)
+				Memory::WriteOrException_U32(exitStatus, it->statusPtr);
+			if (unloadedSelf) {
+				// The thread that asked exits with its exit code, which was kept as the wait value.
+				u32 waitError;
+				int exitCode = (int)__KernelGetWaitValue(it->threadID, waitError);
+				if (exitCode < 0) {
+					exitCode = SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
+				}
+				__KernelDeleteThread(it->threadID, exitCode, "stopped and unloaded own module");
 			} else {
-				if (it->statusPtr != 0)
-					Memory::WriteOrException_U32(exitStatus, it->statusPtr);
-				__KernelResumeThreadFromWait(it->threadID, module->nm.status == MODULE_STATUS_STARTED ? leftModuleID : 0);
+				__KernelResumeThreadFromWait(it->threadID, waitResult);
 			}
 		}
 	}
@@ -3223,19 +4236,12 @@ void __KernelReturnFromModuleFunc() {
 		}
 	}
 
-	if (module->nm.status == MODULE_STATUS_UNLOADING) {
-		// TODO: Delete the waiting thread?
+	if (unloadedSelf || deleteModule) {
 		module->Cleanup();
 		kernelObjects.Destroy<PSPModule>(leftModuleID);
 	}
 	hleNoLogVoid();
 }
-
-struct GetModuleIdByAddressArg
-{
-	u32 addr;
-	SceUID result;
-};
 
 // ModuleMgrForUser_D2FBC957. Looks up the gp value of whichever module contains an address, which
 // is how a library that is handed function pointers from another module can call them: MIPS code
@@ -3243,55 +4249,32 @@ struct GetModuleIdByAddressArg
 // Named after what it does; the official name isn't known.
 static u32 sceKernelGetModuleGPByAddress(u32 addr, u32 gpPtr) {
 	// Four bytes get written, so check for four - IsValidAddress would pass on the last three
-	// bytes of a region.
-	if (!Memory::IsValidRange(gpPtr, 4)) {
-		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad gp pointer");
+	// bytes of a region. A user caller can't pass kernel addresses (modules/selfunload).
+	if (IsUserKernelAddress(addr) || !Memory::IsValidRange(gpPtr, 4) || IsUserKernelRange(gpPtr, 4)) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad address or gp pointer");
 	}
 
-	u32 gp = 0;
-	bool found = false;
-	kernelObjects.Iterate<PSPModule>([&](int id, PSPModule *module) -> bool {
-		const u32 start = module->memoryBlockAddr, size = module->memoryBlockSize;
-		if (start != 0 && start <= addr && start + size > addr) {
-			gp = module->nm.gp_value;
-			found = true;
-			return false;
-		}
-		return true;
-	});
-
-	if (!found) {
+	PSPModule *module = FindModuleByAddress(addr);
+	if (!module) {
 		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_UNKNOWN_MODULE, "no module at %08x", addr);
 	}
-	Memory::WriteUnchecked_U32(gp, gpPtr);
-	return hleLogDebug(Log::sceModule, 0, "gp=%08x", gp);
+	Memory::WriteUnchecked_U32(module->nm.gp_value, gpPtr);
+	return hleLogDebug(Log::sceModule, 0, "gp=%08x", module->nm.gp_value);
 }
 
-static u32 sceKernelGetModuleIdByAddress(u32 moduleAddr)
-{
-	GetModuleIdByAddressArg state;
-	state.addr = moduleAddr;
-	state.result = SCE_KERNEL_ERROR_UNKNOWN_MODULE;
-
-	kernelObjects.Iterate<PSPModule>([&state](int id, PSPModule *module) -> bool {
-		const u32 start = module->memoryBlockAddr, size = module->memoryBlockSize;
-		if (start != 0 && start <= state.addr && start + size > state.addr) {
-			state.result = module->GetUID();
-			return false;
-		}
-		return true;
-	});
-
-	if (state.result == (SceUID)SCE_KERNEL_ERROR_UNKNOWN_MODULE) {
-		return hleLogError(Log::sceModule, state.result, "module not found at address");
-	} else {
-		return hleLogDebugOrError(Log::sceModule, state.result, "%08x", state.result);
+static u32 sceKernelGetModuleIdByAddress(u32 moduleAddr) {
+	if (IsUserKernelAddress(moduleAddr)) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "kernel address");
 	}
+	PSPModule *module = FindModuleByAddress(moduleAddr);
+	if (!module) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_UNKNOWN_MODULE, "module not found at address");
+	}
+	return hleLogDebug(Log::sceModule, module->GetUID());
 }
 
-static u32 sceKernelGetModuleId()
-{
-	return hleLogDebug(Log::sceModule, __KernelGetCurThreadModuleId());
+static u32 sceKernelGetModuleId() {
+	return hleLogDebug(Log::sceModule, GetCallerModuleId());
 }
 
 u32 sceKernelFindModuleByUID(u32 uid)
@@ -3304,6 +4287,32 @@ u32 sceKernelFindModuleByUID(u32 uid)
 	return hleLogInfo(Log::sceModule, module->modulePtr.ptr);
 }
 
+// The firmware's semawm.prx walks the first 0x200 bytes, the registered libraries' 128 hash buckets,
+// for libraries a custom firmware adds (decrypted from semawm 6.61, run by PMP Mod and psp-me-bench).
+// We don't keep LoadCore's structures, so every bucket is empty.
+u32 sceKernelQueryLoadCoreCB() {
+	if (!g_loadCoreCB) {
+		u32 size = 0x400;
+		const u32 addr = kernelMemory.Alloc(size, false, "LoadCoreCB");
+		if (addr == (u32)-1)
+			return hleLogError(Log::sceModule, 0, "out of kernel memory");
+		Memory::Memset(addr, 0, size, "LoadCoreCB");
+		g_loadCoreCB = addr;
+	}
+	return hleLogInfo(Log::sceModule, g_loadCoreCB);
+}
+
+u32 __KernelFindModuleByName(const char *name) {
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (module && !module->isFake && strcmp(name, module->nm.name) == 0) {
+			return module->modulePtr.ptr;
+		}
+	}
+	return 0;
+}
+
 u32 sceKernelFindModuleByName(const char *name)
 {
 	u32 error;
@@ -3313,12 +4322,16 @@ u32 sceKernelFindModuleByName(const char *name)
 			continue;
 		if (strcmp(name, module->nm.name) == 0) {
 			if (!module->isFake) {
-				INFO_LOG(Log::sceModule, "%d = sceKernelFindModuleByName(%s)", module->modulePtr.ptr, name);
-				return hleLogInfo(Log::sceModule, module->modulePtr.ptr);
+				// Debug: on the XMB, ARK's vshctrl asks for its VSH menu on every pad read.
+				return hleLogDebug(Log::sceModule, module->modulePtr.ptr);
 			} else {
 				return hleDelayResult(hleLogWarning(Log::sceModule, 0, "Module Fake"), "Module Fake", 1000 * 1000);
 			}
 		}
+	}
+	if (g_runningVSH) {
+		// ARK's vshctrl asks for its VSH menu on every pad read.
+		return hleLogDebug(Log::sceModule, 0, "Module Not Found");
 	}
 	return hleLogWarning(Log::sceModule, 0, "Module Not Found");
 }
@@ -3340,18 +4353,20 @@ static u32 sceKernelLoadModuleByID(u32 id, u32 flags, u32 lmoptionPtr) {
 	const SceKernelLMOption *lmoption = 0;
 	if (lmoptionPtr) {
 		lmoption = (const SceKernelLMOption *)Memory::GetPointerOrException(lmoptionPtr);
-		WARN_LOG_REPORT(Log::Loader, "sceKernelLoadModuleByID: unsupported options size=%08x, flags=%08x, pos=%d, access=%d, data=%d, text=%d", lmoption->size, lmoption->flags, lmoption->position, lmoption->access, lmoption->mpiddata, lmoption->mpidtext);
+		WARN_LOG(Log::Loader, "sceKernelLoadModuleByID: unsupported options size=%08x, flags=%08x, pos=%d, access=%d, data=%d, text=%d", lmoption->size, lmoption->flags, lmoption->position, lmoption->access, lmoption->mpiddata, lmoption->mpidtext);
 	}
 	u32 pos = (u32)pspFileSystem.SeekFile(handle, 0, FILEMOVE_CURRENT);
 	size_t size = pspFileSystem.SeekFile(handle, 0, FILEMOVE_END);
 	std::string error_string;
 	pspFileSystem.SeekFile(handle, pos, FILEMOVE_BEGIN);
 	PSPModule *module = nullptr;
-	u8 *temp = new u8[size - pos];
-	pspFileSystem.ReadFile(handle, temp, size - pos);
+	// The game may have seeked past the end.
+	const size_t remaining = size > pos ? size - pos : 0;
+	u8 *temp = new u8[remaining]();
+	const size_t bytesRead = pspFileSystem.ReadFile(handle, temp, remaining);
 
 	u32 magic;
-	module = __KernelLoadELFFromPtr(temp, size - pos, 0, lmoption ? lmoption->position == PSP_SMEM_High : false, &error_string, &magic, "", error);
+	module = __KernelLoadELFFromPtr(temp, std::min(bytesRead, remaining), 0, lmoption ? lmoption->position == PSP_SMEM_High : false, &error_string, &magic, "", error);
 	delete [] temp;
 
 	if (!module) {
@@ -3455,7 +4470,7 @@ SceUID sceKernelLoadModuleBufferUsbWlan(u32 size, u32 bufPtr, u32 flags, u32 lmo
 	const SceKernelLMOption *lmoption = 0;
 	if (lmoptionPtr) {
 		lmoption = (const SceKernelLMOption *)Memory::GetPointerOrException(lmoptionPtr);
-		WARN_LOG_REPORT(Log::Loader, "sceKernelLoadModuleBufferUsbWlan: unsupported options size=%08x, flags=%08x, pos=%d, access=%d, data=%d, text=%d", lmoption->size, lmoption->flags, lmoption->position, lmoption->access, lmoption->mpiddata, lmoption->mpidtext);
+		WARN_LOG(Log::Loader, "sceKernelLoadModuleBufferUsbWlan: unsupported options size=%08x, flags=%08x, pos=%d, access=%d, data=%d, text=%d", lmoption->size, lmoption->flags, lmoption->position, lmoption->access, lmoption->mpiddata, lmoption->mpidtext);
 	}
 	std::string error_string;
 	PSPModule *module = nullptr;
@@ -3466,6 +4481,9 @@ SceUID sceKernelLoadModuleBufferUsbWlan(u32 size, u32 bufPtr, u32 flags, u32 lmo
 	char fakeDebugFilename[512];
 	snprintf(fakeDebugFilename, sizeof(fakeDebugFilename), "moduleByPtr_%08x_%d", bufPtr, (int)size);
 
+	if (!Memory::IsValidRange(bufPtr, size)) {
+		return hleLogError(Log::Loader, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "Bad module buffer %08x (%d bytes)", bufPtr, size);
+	}
 	module = __KernelLoadELFFromPtr(Memory::GetPointerOrException(bufPtr), size, 0, lmoption ? lmoption->position == PSP_SMEM_High : false, &error_string, &magic, fakeDebugFilename, error);
 
 	if (!module) {
@@ -3502,16 +4520,21 @@ SceUID sceKernelLoadModuleBufferUsbWlan(u32 size, u32 bufPtr, u32 flags, u32 lmo
 static u32 sceKernelQueryModuleInfo(u32 uid, u32 infoAddr)
 {
 	DEBUG_LOG(Log::sceModule, "sceKernelQueryModuleInfo(%i, %08x)", uid, infoAddr);
+	// The pointer is checked before the id, and once an SDK version past 2.07 is set, only the
+	// two struct sizes are accepted (modules/queryinfo).
+	if (!Memory::IsValidRange(infoAddr, 0x40)) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad infoAddr");
+	}
+	auto info = PSPPointer<ModuleInfo>::Create(infoAddr);
+	if ((u32)(sceKernelGetCompiledSdkVersion() & 0xFFFF0000) > 0x0207FFFF && info->size != 0x40 && info->size != 0x60) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_SIZE, "bad size %d", (int)info->size);
+	}
+
 	u32 error;
 	PSPModule *module = kernelObjects.Get<PSPModule>(uid, error);
 	if (!module) {
-		return error;
+		return hleLogError(Log::sceModule, error);
 	}
-	if (!Memory::IsValidAddress(infoAddr)) {
-		return hleLogError(Log::sceModule, -1, "bad infoAddr");
-	}
-
-	auto info = PSPPointer<ModuleInfo>::Create(infoAddr);
 
 	memcpy(info->segmentaddr, module->nm.segmentaddr, sizeof(info->segmentaddr));
 	memcpy(info->segmentsize, module->nm.segmentsize, sizeof(info->segmentsize));
@@ -3537,14 +4560,24 @@ static u32 sceKernelQueryModuleInfo(u32 uid, u32 infoAddr)
 
 static u32 sceKernelGetModuleIdList(u32 resultBuffer, u32 resultBufferSize, u32 idCountAddr)
 {
-	ERROR_LOG(Log::sceModule, "UNTESTED sceKernelGetModuleIdList(%08x, %i, %08x)", resultBuffer, resultBufferSize, idCountAddr);
-	
+	// pspautotests modules/idlist: the size is in bytes, a partial entry at the end still gets
+	// written, and the count covers every module whether it fit or not. Both pointers are required.
+	if (resultBuffer == 0 || (int)resultBufferSize < 0 || IsUserKernelRange(resultBuffer, resultBufferSize)) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad buffer");
+	}
+	if (!Memory::IsValidRange(idCountAddr, 4) || IsUserKernelRange(idCountAddr, 4)) {
+		return hleLogError(Log::sceModule, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad count pointer");
+	}
+
 	int idCount = 0;
 	u32 resultBufferOffset = 0;
 
 	u32 error;
 	for (SceUID moduleId : loadedModules) {
 		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (!module) {
+			continue;
+		}
 		if (!module->isFake || liedAboutThisModule(module)) {
 			if (resultBufferOffset < resultBufferSize) {
 				Memory::WriteOrException_U32(module->GetUID(), resultBuffer + resultBufferOffset);
@@ -3555,8 +4588,7 @@ static u32 sceKernelGetModuleIdList(u32 resultBuffer, u32 resultBufferSize, u32 
 	}
 
 	Memory::WriteOrException_U32(idCount, idCountAddr);
-	
-	return hleNoLog(0);
+	return hleLogDebug(Log::sceModule, 0);
 }
 
 bool DescribeModuleAddress(u32 address, char *buffer, size_t bufferSize) {
@@ -3592,8 +4624,8 @@ bool DescribeModuleAddress(u32 address, char *buffer, size_t bufferSize) {
 }
 
 //fix for tiger x dragon
-static u32 sceKernelLoadModuleForLoadExecVSHDisc(const char *name, u32 flags, u32 optionAddr) {
-	return sceKernelLoadModule(name, flags, optionAddr);
+static u32 sceKernelLoadModuleForLoadExecVSHDisc(MIPSState *mips, const char *name, u32 flags, u32 optionAddr) {
+	return sceKernelLoadModule(mips, name, flags, optionAddr);
 }
 
 // How the VSH loads its own plugins - the XMB's UI lives in flash0:/vsh/module/*_plugin.prx and
@@ -3604,8 +4636,8 @@ static u32 sceKernelLoadModuleForLoadExecVSHDisc(const char *name, u32 flags, u3
 //
 // The apitype the name refers to only affects what the loaded module may itself do; loading is
 // otherwise the ordinary path, same as sceKernelLoadModuleForLoadExecVSHDisc above.
-static u32 sceKernelLoadModuleVSH(const char *name, u32 flags, u32 optionAddr) {
-	return sceKernelLoadModule(name, flags, optionAddr);
+static u32 sceKernelLoadModuleVSH(MIPSState *mips, const char *name, u32 flags, u32 optionAddr) {
+	return sceKernelLoadModule(mips, name, flags, optionAddr);
 }
 
 // Looks up an already-loaded module by the name in its module info, returning its uid.
@@ -3630,7 +4662,7 @@ const HLEFunction ModuleMgrForUser[] = {
 	{0X2E0911AA, &WrapU_U<sceKernelUnloadModule>,                       "sceKernelUnloadModule",                   'x', "x"      },
 	{0X710F61B5, nullptr,                                               "sceKernelLoadModuleMs",                   '?', ""       },
 	{0XF9275D98, &WrapI_UUUU<sceKernelLoadModuleBufferUsbWlan>,         "sceKernelLoadModuleBufferUsbWlan",        'i', "xxxx"   }, /// ??
-	{0XCC1D3699, nullptr,                                               "sceKernelStopUnloadSelfModule",           '?', ""       },
+	{0XCC1D3699, &WrapU_UUUU<sceKernelStopUnloadSelfModule>,            "sceKernelStopUnloadSelfModule",           'x', "xxxx"   },
 	{0X748CBED9, &WrapU_UU<sceKernelQueryModuleInfo>,                   "sceKernelQueryModuleInfo",                'x', "xx"     },
 	{0XD8B73127, &WrapU_U<sceKernelGetModuleIdByAddress>,               "sceKernelGetModuleIdByAddress",           'x', "x"      },
 	{0XF0A26395, &WrapU_V<sceKernelGetModuleId>,                        "sceKernelGetModuleId",                    'x', ""       },
@@ -3647,8 +4679,8 @@ const HLEFunction ModuleMgrForKernel[] = {
 	{0x50F0C1EC, &WrapU_UUUUU<sceKernelStartModule>,                    "sceKernelStartModule",                    'v', "xxxxx", HLE_NOT_IN_INTERRUPT | HLE_NOT_DISPATCH_SUSPENDED | HLE_KERNEL_SYSCALL },
 	{0x977DE386, &WrapU_CUU<sceKernelLoadModule>,                       "sceKernelLoadModule",                     'x', "sxx",   HLE_KERNEL_SYSCALL },
 	{0xA1A78C58, &WrapU_CUU<sceKernelLoadModuleForLoadExecVSHDisc>,     "sceKernelLoadModuleForLoadExecVSHDisc",   'x', "sxx",   HLE_KERNEL_SYSCALL }, //fix for tiger x dragon
-	{0xCC1D3699, &WrapU_UUU<sceKernelSelfStopUnloadModule>,             "sceKernelStopUnloadSelfModule",           'x', "xxx",   HLE_KERNEL_SYSCALL }, // used in Dissidia final fantasy chinese patch
-	{0XD1FF982A, &WrapU_UUUUU<sceKernelStopModule>,                     "sceKernelStopModule",                     'x', "xxxxx", HLE_KERNEL_SYSCALL | HLE_NOT_IN_INTERRUPT | HLE_NOT_DISPATCH_SUSPENDED }, // used in Dissidia final fantasy chinese patch
+	{0xCC1D3699, &WrapU_UUUU<sceKernelStopUnloadSelfModule>,            "sceKernelStopUnloadSelfModule",           'x', "xxxx",  HLE_KERNEL_SYSCALL }, // used in Dissidia final fantasy chinese patch
+	{0xE5D6087B, &WrapU_UUUUU<sceKernelStopModule>,                     "sceKernelStopModule",                     'x', "xxxxx", HLE_KERNEL_SYSCALL | HLE_NOT_IN_INTERRUPT | HLE_NOT_DISPATCH_SUSPENDED }, // used in Dissidia final fantasy chinese patch
 	{0x748CBED9, &WrapU_UU<sceKernelQueryModuleInfo>,                   "sceKernelQueryModuleInfo",                'x', "xx",    HLE_KERNEL_SYSCALL },
 	{0x644395E2, &WrapU_UUU<sceKernelGetModuleIdList>,                  "sceKernelGetModuleIdList",                'x', "xxx",   HLE_KERNEL_SYSCALL },
 	{0X2E0911AA, &WrapU_U<sceKernelUnloadModule>,                       "sceKernelUnloadModule",                   'x', "x" ,    HLE_KERNEL_SYSCALL },
@@ -3665,6 +4697,11 @@ const HLEFunction ModuleMgrForKernel[] = {
 	{0x329C89DB, &WrapU_CUU<sceKernelLoadModuleVSH>,                    "sceKernelLoadModuleVSH",                  'x', "sxx",   HLE_KERNEL_SYSCALL },
 	{0x8909A807, &WrapU_CUU<sceKernelLoadModuleVSH>,                    "sceKernelLoadModuleVSH",                  'x', "sxx",   HLE_KERNEL_SYSCALL },
 	{0xBDFEEC4F, &WrapU_CUU<sceKernelLoadModuleVSH>,                    "sceKernelLoadModuleVSH",                  'x', "sxx",   HLE_KERNEL_SYSCALL },
+	// 6.60 NIDs.
+	{0x939E4270, &WrapU_CUU<sceKernelLoadModule>,                       "sceKernelLoadModuleForKernel",            'x', "sxx",   HLE_KERNEL_SYSCALL },
+	{0x3FF74DF1, &WrapU_UUUUU<sceKernelStartModule>,                    "sceKernelStartModule",                    'v', "xxxxx", HLE_NOT_IN_INTERRUPT | HLE_NOT_DISPATCH_SUSPENDED | HLE_KERNEL_SYSCALL },
+	{0x387E3CA9, &WrapU_U<sceKernelUnloadModule>,                       "sceKernelUnloadModule",                   'x', "x" ,    HLE_KERNEL_SYSCALL },
+	{0xE5D6087B, &WrapU_UUUUU<sceKernelStopModule>,                     "sceKernelStopModule",                     'x', "xxxxx", HLE_KERNEL_SYSCALL | HLE_NOT_IN_INTERRUPT | HLE_NOT_DISPATCH_SUSPENDED },
 };
 
 void Register_ModuleMgrForUser() {
@@ -3675,11 +4712,3 @@ void Register_ModuleMgrForKernel() {
 	RegisterHLEModule("ModuleMgrForKernel", ARRAY_SIZE(ModuleMgrForKernel), ModuleMgrForKernel);
 }
 
-static const HLEFunction SystemCtrlForKernel[] = {
-	{0x1C90BECB, &WrapU_U<sctrlHENSetStartModuleHandler>, "sctrlHENSetStartModuleHandler", 'x', "x", HLE_KERNEL_SYSCALL},
-	{0x78E46415, &WrapU_C<sctrlHENFindDriver>,            "sctrlHENFindDriver",              'x', "s", HLE_KERNEL_SYSCALL},
-};
-
-void Register_SystemCtrlForKernel() {
-	RegisterHLEModule("SystemCtrlForKernel", ARRAY_SIZE(SystemCtrlForKernel), SystemCtrlForKernel);
-}

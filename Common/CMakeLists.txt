@@ -60,6 +60,8 @@ set(CommonVR
 	VR/VRMath.h
 	VR/VRRenderer.cpp
 	VR/VRRenderer.h
+	VR/VRVulkan.cpp
+	VR/VRVulkan.h
 )
 
 add_library(Common STATIC
@@ -200,6 +202,7 @@ add_library(Common STATIC
 	GPU/Vulkan/VulkanBarrier.h
 	GPU/Vulkan/VulkanDebug.cpp
 	GPU/Vulkan/VulkanDebug.h
+	GPU/Vulkan/VulkanDriverVars.h
 	GPU/Vulkan/VulkanContext.cpp
 	GPU/Vulkan/VulkanContext.h
 	GPU/Vulkan/FixedSPIRVCache.h
@@ -272,10 +275,13 @@ add_library(Common STATIC
 	Profiler/Profiler.h
 	Render/AtlasGen.cpp
 	Render/AtlasGen.h
+	Render/DropShadow.cpp
+	Render/DropShadow.h
 	Render/TextureAtlas.cpp
 	Render/TextureAtlas.h
 	Render/DrawBuffer.cpp
 	Render/DrawBuffer.h
+	Render/DrawEnum.h
 	Render/ManagedTexture.cpp
 	Render/ManagedTexture.h
 	Render/Text/Font.h
@@ -389,6 +395,16 @@ add_library(Common STATIC
 )
 
 if(LIBRETRO)
+	target_include_directories(Common PRIVATE ${CMAKE_SOURCE_DIR}/libretro/libretro-common/include)
+endif()
+
+if(USE_LIBNX)
+	# The Switch's GL loader, shared with the libretro core (see GLSwitch.h).
+	target_sources(Common PRIVATE
+		${CMAKE_SOURCE_DIR}/libretro/libretro-common/glsym/rglgen.c
+		${CMAKE_SOURCE_DIR}/libretro/glsym/glsym_gl.c
+	)
+	# For rglgen.h. After the global libretro/, so the generated glsym headers win.
 	target_include_directories(Common PRIVATE ${CMAKE_SOURCE_DIR}/libretro/libretro-common/include)
 endif()
 

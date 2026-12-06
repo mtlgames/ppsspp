@@ -204,28 +204,23 @@ void X64JitBackend::CompIR_System(IRInst inst) {
 		SaveStaticRegisters();
 
 		WriteDebugProfilerStatus(IRProfilerStatus::SYSCALL);
-#ifdef USE_PROFILER
-		// When profiling, we can't skip CallSyscall, since it times syscalls.
-		ABI_CallFunctionC((const u8 *)&CallSyscall, inst.constant);
-#else
-		// Skip the CallSyscall where possible.
+		// Skip the CallSyscall where possible (GetQuickSyscallFunc says when not).
 		{
 			MIPSOpcode op(inst.constant);
 			const HLEFunction *func = GetSyscallFunctionData(op, 0);
 			if (func) {
 				void *quickFunc = GetQuickSyscallFunc(func, op);
 				if (quickFunc) {
-					ABI_CallFunctionP((const u8 *)quickFunc, (void *)func);
+					ABI_CallFunctionPP((const u8 *)quickFunc, mips_, (void *)func);
 				} else {
-					ABI_CallFunctionC((const u8 *)&CallSyscall, inst.constant);
+					ABI_CallFunctionPA((const u8 *)&CallSyscall, mips_, Imm32(inst.constant));
 				}
 			} else {
 				_dbg_assert_(false);
 				// Shouldn't get here, this should be resolved during ->IR compilation.
-				ABI_CallFunctionC((const u8 *)&CallSyscallUnresolvedAtPC, 0);
+				ABI_CallFunctionPA((const u8 *)&CallSyscallUnresolvedAtPC, mips_, Imm32(0));
 			}
 		}
-#endif
 
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
@@ -236,7 +231,7 @@ void X64JitBackend::CompIR_System(IRInst inst) {
 		FlushAll();
 		SaveStaticRegisters();
 		WriteDebugProfilerStatus(IRProfilerStatus::SYSCALL);
-		ABI_CallFunctionC((const u8 *)&CallSyscallUnresolvedAtPC, inst.constant);
+		ABI_CallFunctionPA((const u8 *)&CallSyscallUnresolvedAtPC, mips_, Imm32(inst.constant));
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
 		break;
@@ -245,7 +240,7 @@ void X64JitBackend::CompIR_System(IRInst inst) {
 		FlushAll();
 		SaveStaticRegisters();
 		WriteDebugProfilerStatus(IRProfilerStatus::REPLACEMENT);
-		ABI_CallFunction(GetReplacementFunc(inst.constant)->replaceFunc);
+		ABI_CallFunctionP((const void *)GetReplacementFunc(inst.constant)->replaceFunc, mips_);
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
 
@@ -400,7 +395,7 @@ void X64JitBackend::CompIR_ValidateAddress(IRInst inst) {
 	if (regs_.IsGPRMappedAsPointer(inst.src1)) {
 		LEA(PTRBITS, SCRATCH1, MDisp(regs_.RXPtr(inst.src1), inst.constant));
 #if defined(MASKED_PSP_MEMORY)
-		SUB(PTRBITS, R(SCRATCH1), ImmPtr(Memory::base));
+		SUB(PTRBITS, R(SCRATCH1), ImmPtr(mips_->space->base));
 #else
 		SUB(PTRBITS, R(SCRATCH1), R(MEMBASEREG));
 #endif
@@ -441,12 +436,11 @@ void X64JitBackend::CompIR_ValidateAddress(IRInst inst) {
 
 	// If we got here, something unusual and bad happened, so we'll always go back to the dispatcher.
 	// Because of that, we can avoid flushing outside this case.
-	auto regsCopy = regs_;
-	regsCopy.FlushAll();
+	regs_.FlushAllOnSidePath();
 
 	// Ignores the return value, always returns to the dispatcher.
 	// Otherwise would need a thunk to restore regs.
-	ABI_CallFunctionACC((const void *)&ReportBadAddress, R(SCRATCH1), alignment, isWrite);
+	ABI_CallFunctionACCP((const void *)&ReportBadAddress, R(SCRATCH1), alignment, isWrite, mips_);
 	JMP(dispatcherCheckCoreState_, true);
 
 	for (FixupBranch &b : validJumps)

@@ -26,6 +26,9 @@ struct CommandLineOptions {
 	// If returns CommandLineParseResult::Exit or ::Error, the program should exit immediately (with an error return code if Error).
 	CommandLineParseResult Parse(int argc, const char *argv[], CmdLineMode mode = CmdLineMode::Application);
 	void ApplyToConfig() const;
+	// The options that pick which folders and config files to use (--memstick, --config and so on),
+	// quoted as a Windows command line. A restart with new arguments needs to pass these on.
+	std::string FolderArgsForRestart() const;
 	int PrintUsage(const char *progname, const char *situationText) const;
 
 	CmdLineMode mode;
@@ -36,6 +39,7 @@ struct CommandLineOptions {
 	// --graphics=null: headless only, see GPU_Null.h.
 	std::optional<bool> nullGraphics;
 	std::optional<bool> enableLogging;
+	std::optional<bool> skipLogo;
 	std::optional<LogLevel> logLevel;  // Override log level with this.
 	std::optional<std::string> log;
 	std::vector<std::string> bootFilenames;
@@ -45,15 +49,21 @@ struct CommandLineOptions {
 	std::optional<std::string> startScreen;
 
 	std::optional<bool> escapeExit;
+	std::optional<bool> gameWindow;
 	// Run as if no memory stick were inserted.
 	std::optional<bool> memStickInserted;
+	// Quit the app instead of going to the main menu when the game ends, for external launchers.
 	std::optional<bool> pauseMenuExit;
+	// Point the Homebrew Store at dev-store.ppsspp.org.
+	std::optional<bool> devStore;
 
 	// Enables the WebSocket debugger on startup, on this port (0 = pick automatically).
 	// Also breaks the CPU at start in the headless build. See docs/WebSocketDebugger.md.
 	std::optional<int> debuggerPort;
 	// Same, but without breaking at the entry point first.
 	std::optional<int> debuggerRunPort;
+	// Headless serves the debugger on 127.0.0.1 only, unless this asks for every interface.
+	std::optional<bool> debuggerPublic;
 
 	// The port either of the two debugger options asked for, if any.
 	std::optional<int> DebuggerPort() const {
@@ -72,6 +82,14 @@ struct CommandLineOptions {
 	// Attempts to boot the vsh, which will only work if the correct files are present in the flash
 	// and once we've fixed all the bugs. This is just here to allow testing.
 	std::optional<bool> bootVSH;
+	// What CoreParameter::umdAutoboot gets. --vsh --mount=DISC only puts the disc in the drive,
+	// whatever the XMB's "UMD auto-start" setting says.
+	std::optional<bool> UmdAutoboot() const {
+		if (bootVSH.value_or(false) && bootFilenames.empty() && !mountIso.value_or("").empty()) {
+			return false;
+		}
+		return std::nullopt;
+	}
 
 	std::optional<std::string> appendConfig;
 	std::optional<std::string> root;  // This is supposed to configure host0:.
@@ -155,6 +173,7 @@ struct CommandLineOptions {
 	// SDL only: Option to force a specific OpenGL version (42="4.2",
 	// etc.; -1 means "try them all").
 	// Implemented as a workaround for https://github.com/hrydgard/ppsspp/issues/20687
+	// Headless on Android takes 20 (--graphics=gles2), for testing the ES 2.0 paths.
 	// NOTE: this is currently not persistent (doesn't
 	// go to config), even though --graphics=openglX.Y
 	// also sets the GPU backend which does persist.
@@ -172,6 +191,7 @@ struct CommandLineOptions {
 
 	std::optional<bool> oldAtrac;
 	std::optional<std::string> jitProfile;
+	std::optional<int> jitBench;
 
 	// Headless options that may also be mildly useful in application mode
 	std::optional<int> resolutionScale;
@@ -191,29 +211,64 @@ struct CommandLineOptions {
 	std::optional<bool> printEqualLines;
 	// Headless: print flips per emulated second at the end, counted from the loaded state (if any).
 	std::optional<bool> frameStats;
-	// Headless: draw PPGe (system dialogs) instead of skipping its atlas.  See CoreParameter::drawPPGe.
-	std::optional<bool> drawPPGe;
+	// Headless: pull audio through the resampler like an output device with this period, in frames
+	// at 48 kHz, and print how full the buffer was and how often it ran dry.
+	std::optional<int> audioSinkPeriod;
+	std::optional<bool> audioGranular;
+	// Headless: which of several instances running at once this is (sets PPSSPP_ID, and with it the
+	// instance's 127.0.0.N address and MAC), and whether to run at PSP speed rather than flat out.
+	// Both are for ad hoc tests where instances talk to each other.
+	std::optional<int> instance;
+	// Headless: keep in step in emulated time with the other instances sharing this file (see
+	// InitInstanceSync), of which there are syncCount in all.
+	std::optional<std::string> syncFile;
+	std::optional<int> syncCount;
+	std::optional<bool> realtime;
+	// Headless with --realtime: run at this percentage of PSP speed, through alternate speed 1.
+	std::optional<int> speedPercent;
+	// Added to every ad hoc port on the host. Back-to-back test runs vary it, so a connection doesn't
+	// collide with the previous run's, still in TCP TIME_WAIT.
+	std::optional<int> portOffset;
+	std::optional<bool> adhocServer;
+	std::optional<bool> lagSync;
+	std::optional<std::string> nickname;
+	std::optional<int> adhocDelayMs;
+	std::optional<int> adhocJitterMs;
+	std::optional<int> adhocLossPercent;
+	// Frame profiler logging (builds with USE_PROFILER). See Profiler_SetLogging.
+	std::optional<std::string> profileLog;
+	std::optional<double> profileHitchMs;
+	std::optional<double> profileSpanMs;
 
 	std::optional<std::string> screenshotFilename;
 	std::optional<std::string> screenshotFilenameSave;
 	// Headless: save each test's screenshot as DIR/<test path>.png, for many dumps in one run.
 	std::optional<std::string> screenshotDir;
+	// Headless: append a line per test to this file as each one finishes (see headless/README.md).
+	std::optional<std::string> resultsFile;
 	std::optional<std::string> depthFilenameSave;
+	std::optional<std::string> stencilFilenameSave;
 	std::optional<std::string> dumpAudioFilename;
+	std::optional<std::string> pressScript;
+	std::optional<std::string> screenshotAt;
+	std::optional<std::string> recordDumpAt;
 	std::optional<int> replayEnd;
 	// Headless: apply the game's compatibility settings when replaying a GE frame dump.
 	std::optional<bool> dumpCompat;
 	std::optional<bool> hardwareTransform;
 	std::optional<bool> vertexJit;
 	std::optional<bool> shaderCache;
-	// Headless: comma-separated clip-distance, cull-distance, depth-clamp, framebuffer-fetch, dual-source-blend.
+	std::optional<bool> emulateMediaEngine;
+	// Headless: comma-separated clip-distance, cull-distance, depth-clamp, framebuffer-fetch, dual-source-blend, fragment-depth-write.
 	std::optional<std::string> disableGPUFeatures;
+	// Headless: comma-separated Draw::Bugs names (RASTER_DEPTH_COPY_INEXACT...) to leave unworked-around.
+	std::optional<std::string> ignoreGPUBugs;
 	std::optional<bool> screenshotRenderTarget;
 	std::optional<std::string> screenshotFilenameDiff;
 	// Headless: preserve the alpha channel when saving PNG screenshots.
 	std::optional<bool> screenshotSaveKeepAlpha;
 
-	// Headless: mount an ISO/CSO on umd1:.
+	// Mount an ISO/CSO on umd1: when booting an ELF/PBP (or the VSH).
 	std::optional<std::string> mountIso;
 	// Headless: also log through OutputDebugString (Windows).
 	std::optional<bool> odsLog;
@@ -224,11 +279,25 @@ struct CommandLineOptions {
 	// Headless: generate C++ interpreter dispatch code to stdout and exit.
 	std::optional<bool> generateInterpreterDispatch;
 
-	// SDL only.
+	// Windows and SDL: the size of the window's client area in pixels, for this run only.
 	std::optional<int> xres;
 	std::optional<int> yres;
+	// Windows and SDL: the display's scale factor, where 1.0 is 96 DPI. A phone at Android density D is D / 240.
 	std::optional<double> dpi;
+	// SDL only.
 	std::optional<double> scale;
+
+	// Shown on the main and About screens instead of the build's own version, so a beta build can take
+	// screenshots for the release it is about to become.
+	std::optional<std::string> versionOverride;
+	// Windows: report a mobile device type, to get the phone and tablet UI.
+	std::optional<bool> mobileUI;
+	// No Exit button on the main screen, like the iOS App Store build.
+	std::optional<bool> hideExitButton;
+	// Windows: "LEFT,TOP,RIGHT,BOTTOM" in pixels, the display's safe insets (notch, home indicator).
+	std::optional<std::string> safeInsets;
+	// Application: seconds to wait before taking the --screenshot-save screenshot and exiting.
+	std::optional<double> screenshotDelay;
 };
 
 // Splits a command line string into arguments. Handles double quotes and backslash escapes.

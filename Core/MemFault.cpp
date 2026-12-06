@@ -40,6 +40,7 @@
 #include "Common/Log.h"
 #include "Core/Config.h"
 #include "Core/Core.h"
+#include "Core/HW/Display.h"
 #include "Core/MemFault.h"
 #include "Core/MemMap.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
@@ -55,17 +56,43 @@
 namespace Memory {
 
 static int64_t g_numReportedBadAccesses = 0;
+static const int MAX_IGNORED_ACCESSES_PER_FRAME = 1000;
+static int g_numIgnoredAccessesThisFrame = 0;
+static int g_ignoredAccessesVCount = -1;
 const uint8_t *g_lastCrashAddress;
 MemoryExceptionType g_lastMemoryExceptionType;
 static bool inCrashHandler = false;
+volatile bool g_inIRInterpreter = false;
 
 std::unordered_set<const uint8_t *> g_ignoredAddresses;
 
 void MemFault_Init() {
 	g_numReportedBadAccesses = 0;
+	g_numIgnoredAccessesThisFrame = 0;
+	g_ignoredAccessesVCount = -1;
 	g_lastCrashAddress = nullptr;
 	g_lastMemoryExceptionType = MemoryExceptionType::NONE;
 	g_ignoredAddresses.clear();
+}
+
+// An ignored access costs microseconds of host time and no emulated cycles, so a guest looping over a bad
+// pointer can stretch one emulated frame out for seconds, past Android's ANR timeout as the app waits for
+// the emulator to reach a frame end. Past a limit per frame, we stop ignoring them.
+bool IgnoredBadAccessLimitReached() {
+	const int vCount = __DisplayGetVCount();
+	if (vCount != g_ignoredAccessesVCount) {
+		g_ignoredAccessesVCount = vCount;
+		g_numIgnoredAccessesThisFrame = 0;
+	}
+	return g_numIgnoredAccessesThisFrame >= MAX_IGNORED_ACCESSES_PER_FRAME;
+}
+
+void CountIgnoredBadAccess() {
+	g_numIgnoredAccessesThisFrame++;
+}
+
+int MaxIgnoredBadAccessesPerFrame() {
+	return MAX_IGNORED_ACCESSES_PER_FRAME;
 }
 
 bool MemFault_MayBeResumable() {
@@ -113,6 +140,41 @@ static bool DisassembleNativeAt(const uint8_t *codePtr, int instructionSize, std
 	return false;
 }
 
+#if PPSSPP_ARCH(ARM)
+static constexpr uint32_t ARM_CPSR_THUMB = 1 << 5;
+
+// Android builds the interpreter as Thumb. A first halfword starting with 0b11101, 0b11110 or 0b11111
+// begins a 32-bit instruction.
+static int ThumbInstructionSize(const uint8_t *codePtr) {
+	uint16_t hw;
+	memcpy(&hw, codePtr, 2);
+	return (hw >> 11) >= 0x1D ? 4 : 2;
+}
+
+// ITAdvance() from the ARM ARM, on the IT bits kept in CPSR[15:10] and CPSR[26:25].
+static uint32_t ThumbAdvanceITState(uint32_t cpsr) {
+	uint32_t it = ((cpsr >> 8) & 0xFC) | ((cpsr >> 25) & 3);
+	if ((it & 7) == 0) {
+		it = 0;
+	} else {
+		it = (it & 0xE0) | ((it << 1) & 0x1F);
+	}
+	cpsr &= ~((0x3Fu << 10) | (3u << 25));
+	return cpsr | ((it & 0xFC) << 8) | ((it & 3) << 25);
+}
+#endif
+
+static void StepOverInterpreterAccess(SContext *context, int size) {
+	context->CTX_PC += size;
+#if PPSSPP_ARCH(ARM)
+	// Skipping an instruction in an IT block has to advance the IT state too, or the ones after it run
+	// under the wrong conditions.
+	if (context->arm_cpsr & ARM_CPSR_THUMB) {
+		context->arm_cpsr = ThumbAdvanceITState(context->arm_cpsr);
+	}
+#endif
+}
+
 bool HandleFault(uintptr_t hostAddress, void *ctx) {
 	if (inCrashHandler)
 		return false;
@@ -125,11 +187,12 @@ bool HandleFault(uintptr_t hostAddress, void *ctx) {
 	g_lastCrashAddress = nullptr;
 
 	// TODO: Check that codePtr is within the current JIT space.
-	bool inJitSpace = MIPSComp::jit && MIPSComp::jit->CodeInRange(codePtr);
-	if (!inJitSpace) {
-		// This is a crash in non-jitted code. Not something we want to handle here, ignore.
-		// Actually, we could handle crashes from the IR interpreter here, although recovering the call stack
-		// might be tricky...
+	bool inJitSpace = mipsr4k.jit && mipsr4k.jit->CodeInRange(codePtr);
+	// The IR interpreter's own accesses to PSP memory. We can't redirect those to a crash handler, but we can
+	// step over the faulting instruction and stop the core.
+	const bool inIRInterpreter = !inJitSpace && g_inIRInterpreter;
+	if (!inJitSpace && !inIRInterpreter) {
+		// This is a crash in other non-jitted code. Not something we want to handle here, ignore.
 		inCrashHandler = false;
 		return false;
 	}
@@ -144,14 +207,15 @@ bool HandleFault(uintptr_t hostAddress, void *ctx) {
 	// The dispatcher looks a jump target up in the block shadow, which faults where there's no PSP memory.
 	// The JITs also do that lookup inline at a jump to a register.
 	const uintptr_t shadowAddress = (uintptr_t)blockShadow;
-	const bool shadowFault = shadowAddress && hostAddress >= shadowAddress && hostAddress <= shadowAddress + BLOCK_SHADOW_MASK;
+	// Offsets rather than end addresses: on a 32-bit host, base + size wraps when base is high.
+	const bool shadowFault = shadowAddress && hostAddress >= shadowAddress && hostAddress - shadowAddress <= BLOCK_SHADOW_MASK;
 	if (shadowFault) {
 		baseAddress = shadowAddress;
 	}
 
 	// Check whether hostAddress is within the PSP memory space, which (likely) means it was a guest executable that did the bad access.
 	bool invalidHostAddress = hostAddress == (uintptr_t)0xFFFFFFFFFFFFFFFFULL;
-	if (hostAddress < baseAddress || hostAddress >= baseAddress + addressSpaceSize) {
+	if (hostAddress < baseAddress || hostAddress - baseAddress >= addressSpaceSize) {
 		// Host address outside - this was a different kind of crash.
 		if (!invalidHostAddress) {
 			inCrashHandler = false;
@@ -210,7 +274,16 @@ bool HandleFault(uintptr_t hostAddress, void *ctx) {
 	success = false;
 #endif
 
-	if (MIPSComp::jit && (shadowFault || MIPSComp::jit->IsAtDispatchFetch(codePtr))) {
+	// How far the IR interpreter steps over a faulting access to halt cleanly, 0 if unknown.
+	int interpreterStepSize = success ? info.instructionSize : 0;
+#if PPSSPP_ARCH(ARM)
+	// The analyzer doesn't decode anything yet, but stepping over only needs the length.
+	if (inIRInterpreter && !success) {
+		interpreterStepSize = (context->arm_cpsr & ARM_CPSR_THUMB) ? ThumbInstructionSize(codePtr) : 4;
+	}
+#endif
+
+	if (mipsr4k.jit && (shadowFault || mipsr4k.jit->IsAtDispatchFetch(codePtr))) {
 		// The shadow entry's offset is the target, masked.
 		u32 targetAddr = shadowFault ? guestAddress : currentMIPS->pc;
 		// TODO: Do the other archs and platforms.
@@ -220,7 +293,7 @@ bool HandleFault(uintptr_t hostAddress, void *ctx) {
 #endif
 		Core_ExecException(targetAddr, currentMIPS->pc, ExecExceptionType::JUMP);
 		// Redirect execution to a crash handler that will switch to CoreState::CORE_RUNTIME_ERROR immediately.
-		uintptr_t crashHandler = (uintptr_t)MIPSComp::jit->GetCrashHandler();
+		uintptr_t crashHandler = (uintptr_t)mipsr4k.jit->GetCrashHandler();
 		if (crashHandler != 0) {
 			context->CTX_PC = crashHandler;
 			ERROR_LOG(Log::MemMap, "Bad execution access detected, halting: %08x (last known pc %08x, host: %p)", targetAddr, currentMIPS->pc, (void *)hostAddress);
@@ -239,10 +312,25 @@ bool HandleFault(uintptr_t hostAddress, void *ctx) {
 		type = MemoryExceptionType::UNKNOWN;
 	}
 
+	if (inIRInterpreter && interpreterStepSize == 0) {
+		// Without the instruction's size we can't step over it.
+		inCrashHandler = false;
+		return false;
+	}
+	if (inIRInterpreter && coreState == CORE_RUNTIME_ERROR) {
+		// Already reported, the interpreter just hasn't reached the end of the block yet.
+		StepOverInterpreterAccess(context, interpreterStepSize);
+		inCrashHandler = false;
+		return true;
+	}
+
 	g_lastMemoryExceptionType = type;
 
+	const bool tooManyThisFrame = IgnoredBadAccessLimitReached();
+
 	bool handled = true;
-	if (success && (g_Config.bIgnoreBadMemAccess || g_ignoredAddresses.find(codePtr) != g_ignoredAddresses.end())) {
+	if (success && !tooManyThisFrame && (g_Config.bIgnoreBadMemAccess || g_ignoredAddresses.find(codePtr) != g_ignoredAddresses.end())) {
+		CountIgnoredBadAccess();
 		if (!info.isMemoryWrite) {
 			// It was a read. Fill the destination register with 0.
 			// TODO
@@ -252,7 +340,7 @@ bool HandleFault(uintptr_t hostAddress, void *ctx) {
 		g_numReportedBadAccesses++;
 		if (g_numReportedBadAccesses < 100) {
 			std::string temp;
-			if (MIPSComp::jit && MIPSComp::jit->DescribeCodePtr(codePtr, temp)) {
+			if (mipsr4k.jit && mipsr4k.jit->DescribeCodePtr(codePtr, temp)) {
 				ERROR_LOG(Log::MemMap, "Bad memory access detected and ignored: %08x (%p) at %s", guestAddress, (void *)hostAddress, temp.c_str());
 			} else {
 				ERROR_LOG(Log::MemMap, "Bad memory access detected and ignored: %08x (%p)", guestAddress, (void *)hostAddress);
@@ -261,7 +349,7 @@ bool HandleFault(uintptr_t hostAddress, void *ctx) {
 	} else {
 		std::string infoString = "";
 		std::string temp;
-		if (MIPSComp::jit && MIPSComp::jit->DescribeCodePtr(codePtr, temp)) {
+		if (mipsr4k.jit && mipsr4k.jit->DescribeCodePtr(codePtr, temp)) {
 			infoString += temp + " ";
 		}
 		temp.clear();
@@ -269,20 +357,34 @@ bool HandleFault(uintptr_t hostAddress, void *ctx) {
 			infoString += "(" + temp + ") ";
 		}
 
-		// Either bIgnoreBadMemAccess is off, or we failed recovery analysis.
+		// Either bIgnoreBadMemAccess is off, we failed recovery analysis, or there were too many this frame.
 		// We can't ignore this memory access.
+		if (tooManyThisFrame) {
+			infoString += StringFromFormat("(over %d ignored bad accesses in one frame) ", MAX_IGNORED_ACCESSES_PER_FRAME);
+		}
 		uint32_t approximatePC = currentMIPS->pc;
 		// TODO: Determine access size from the disassembled native instruction. We have some partial info already,
 		// just need to clean it up.
 		Core_MemoryException(guestAddress, info.OperandSizeInBytes(), approximatePC, type, infoString, true);
+
+		if (inIRInterpreter) {
+			// Step over the access and stop the core, like the JITs' crash handlers do. The interpreter
+			// leaves at the next block exit, which checks the downcount. Resuming isn't possible, the guest
+			// has already run on past the access.
+			StepOverInterpreterAccess(context, interpreterStepSize);
+			coreState = CORE_RUNTIME_ERROR;
+			currentMIPS->downcount = -1;
+			inCrashHandler = false;
+			return true;
+		}
 
 		// There's a small chance we can resume from this type of crash.
 		g_lastCrashAddress = codePtr;
 
 		// Redirect execution to a crash handler that will switch to CoreState::CORE_RUNTIME_ERROR immediately.
 		uintptr_t crashHandler = 0;
-		if (MIPSComp::jit)
-			crashHandler = (uintptr_t)MIPSComp::jit->GetCrashHandler();
+		if (mipsr4k.jit)
+			crashHandler = (uintptr_t)mipsr4k.jit->GetCrashHandler();
 		if (crashHandler != 0)
 			context->CTX_PC = crashHandler;
 		else

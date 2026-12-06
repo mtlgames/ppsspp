@@ -184,6 +184,7 @@ public:
 	std::vector<const VirtualFramebuffer *> GetFramebufferList() const override { return std::vector<const VirtualFramebuffer *>(); }
 	void InvalidateCache(u32 addr, int size, GPUInvalidationType type) override;
 	void PerformWriteFormattedFromMemory(u32 addr, int size, int width, GEBufferFormat format, int rectWidth) override;
+	void PerformWriteRectFromMemory(u32 addr, int stride, int width, int height, GEBufferFormat format) override;
 	bool PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags = GPUCopyFlag::NONE) override;
 	bool PerformMemorySet(u32 dest, u8 v, int size) override;
 	bool PerformReadbackToMemory(u32 dest, int size) override;
@@ -249,6 +250,7 @@ public:
 
 	bool GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits) override;
 	void ResetMatrices() override;
+	bool TracksVisibleMatrices() const override { return true; }
 
 	void Execute_ImmVertexAlphaPrim(u32 op, u32 diff);
 
@@ -256,6 +258,8 @@ public:
 
 	void BeginHostFrame(const DisplayLayoutConfig &config) override;
 	bool PresentedThisFrame() const override;
+	void SetPresentationOutput(const OutputParams *output) override;
+	bool PresentsToOtherOutput() const override;
 
 protected:
 	void FastRunLoop(DisplayList &list) override;

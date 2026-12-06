@@ -53,7 +53,7 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 	*fragmentShaderFlags = (FragmentShaderFlags)0;
 	errorString->clear();
 
-	bool useStereo = id.Bit(FS_BIT_STEREO);
+	bool useStereo = gstate_c.Use(GPU_USE_SINGLE_PASS_STEREO);
 	bool highpFog = false;
 	bool highpTexcoord = false;
 	bool enableFragmentTestCache = gstate_c.Use(GPU_USE_FRAGMENT_TEST_CACHE);
@@ -108,11 +108,11 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 	bool lmode = id.Bit(FS_BIT_LMODE);
 	bool doTexture = id.Bit(FS_BIT_DO_TEXTURE);
 	bool enableFog = id.Bit(FS_BIT_ENABLE_FOG);
-	bool enableAlphaTest = id.Bit(FS_BIT_ALPHA_TEST);
+	bool enableAlphaTest = id.AlphaTest();
 
 	bool alphaTestAgainstZero = id.Bit(FS_BIT_ALPHA_AGAINST_ZERO);
 	bool testForceToZero = id.Bit(FS_BIT_TEST_DISCARD_TO_ZERO);
-	bool enableColorTest = id.Bit(FS_BIT_COLOR_TEST);
+	bool enableColorTest = id.ColorTest();
 	bool colorTestAgainstZero = id.Bit(FS_BIT_COLOR_AGAINST_ZERO);
 	bool doTextureProjection = id.Bit(FS_BIT_DO_TEXTURE_PROJ);
 
@@ -155,8 +155,8 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 	}
 	bool colorWriteMask = id.Bit(FS_BIT_COLOR_WRITEMASK) && compat.bitwiseOps;
 
-	GEComparison alphaTestFunc = (GEComparison)id.Bits(FS_BIT_ALPHA_TEST_FUNC, 3);
-	GEComparison colorTestFunc = (GEComparison)id.Bits(FS_BIT_COLOR_TEST_FUNC, 2);
+	GEComparison alphaTestFunc = id.AlphaTestFunc();
+	GEComparison colorTestFunc = id.ColorTestFunc();
 	bool needShaderTexClamp = id.Bit(FS_BIT_SHADER_TEX_CLAMP);
 
 	GETexFunc texFunc = (GETexFunc)id.Bits(FS_BIT_TEXFUNC, 3);
@@ -171,6 +171,13 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 	if (compat.glslES30 || compat.shaderLanguage == ShaderLanguage::GLSL_VULKAN) {
 		shading = doFlatShading ? "flat" : "";
 	}
+	// With GPU_USE_SCREEN_LINEAR_COLOR, colors and fog come scaled by w, with w in v_fogdepth.y (see the vertex
+	// shader generator). In GLSL, the varyings can't be overwritten, so the unscaled values go in these.
+	const bool screenLinear = gstate_c.Use(GPU_USE_SCREEN_LINEAR_COLOR);
+	const bool unscaleLocals = screenLinear && compat.shaderLanguage != HLSL_D3D11;
+	const char *color0Name = unscaleLocals ? "vcolor0" : "v_color0";
+	const char *color1Name = unscaleLocals ? "vcolor1" : "v_color1";
+	const char *fogName = unscaleLocals ? "vfogdepth" : "v_fogdepth";
 
 
 	GEBlendSrcFactor replaceBlendFuncA = (GEBlendSrcFactor)id.Bits(FS_BIT_BLENDFUNC_A, 4);
@@ -186,6 +193,8 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 
 	bool fetchFramebuffer = needFramebufferRead && id.Bit(FS_BIT_USE_FRAMEBUFFER_FETCH);
 	bool readFramebufferTex = needFramebufferRead && !id.Bit(FS_BIT_USE_FRAMEBUFFER_FETCH);
+	// Only Vulkan sets it (Bugs::EQUAL_DEPTH_TEST_BROKEN), and never with a framebuffer read, which takes the binding.
+	const bool shaderDepthEqual = id.Bit(FS_BIT_SHADER_DEPTH_EQUAL) && compat.shaderLanguage == GLSL_VULKAN && !needFramebufferRead;
 
 	// Vulkan GLSL reads the framebuffer through an input attachment. Only the Metal backend uses that, where
 	// SPIRV-Cross turns it into programmable blending ([[color(0)]]).
@@ -222,6 +231,8 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 		if (readFramebufferTex) {
 			// The framebuffer texture is always bound as an array.
 			p.F("layout (set = 0, binding = %d) uniform sampler2DArray fbotex;\n", DRAW_BINDING_2ND_TEXTURE);
+		} else if (shaderDepthEqual) {
+			p.F("layout (set = 0, binding = %d) uniform sampler2DArray depthCopy;\n", DRAW_BINDING_2ND_TEXTURE);
 		} else if (fetchFramebuffer) {
 			p.F("layout (input_attachment_index = 0, set = 0, binding = %d) uniform subpassInput inputColor;\n", DRAW_BINDING_2ND_TEXTURE);
 		}
@@ -233,11 +244,12 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 		// Note: the precision qualifiers must match the vertex shader!
 		// Centroid, matching the vertex shader.
 		const char *colorQualifier = *shading ? shading : "centroid";
-		WRITE(p, "layout (location = 1) %s in lowp vec4 v_color0;\n", colorQualifier);
+		const char *colorPrecision = screenLinear ? "highp" : "lowp";
+		WRITE(p, "layout (location = 1) %s in %s vec4 v_color0;\n", colorQualifier, colorPrecision);
 		if (lmode) {
-			WRITE(p, "layout (location = 2) %s in lowp vec3 v_color1;\n", colorQualifier);
+			WRITE(p, "layout (location = 2) %s in %s vec3 v_color1;\n", colorQualifier, colorPrecision);
 		}
-		WRITE(p, "layout (location = 3) in highp float v_fogdepth;\n");
+		WRITE(p, "layout (location = 3) in highp %s v_fogdepth;\n", screenLinear ? "vec2" : "float");
 		if (doTexture) {
 			WRITE(p, "layout (location = 0) centroid in highp vec3 v_texcoord;\n");
 		}
@@ -304,7 +316,7 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 		if (lmode) {
 			WRITE(p, "  vec3 v_color1: COLOR1;\n");
 		}
-		WRITE(p, "  float v_fogdepth: TEXCOORD1;\n");
+		WRITE(p, "  %s v_fogdepth: TEXCOORD1;\n", screenLinear ? "vec2" : "float");
 		if (needFragCoord) {
 			if (compat.shaderLanguage == HLSL_D3D11) {
 				WRITE(p, "  vec4 pixelPos : SV_POSITION;\n");
@@ -421,15 +433,20 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 
 		// Varyings
 
-		WRITE(p, "%s %s lowp vec4 v_color0;\n", shading, compat.varying_fs);
+		const char *colorPrecision = screenLinear ? "highp" : "lowp";
+		WRITE(p, "%s %s %s vec4 v_color0;\n", shading, compat.varying_fs, colorPrecision);
 		if (lmode) {
-			WRITE(p, "%s %s lowp vec3 v_color1;\n", shading, compat.varying_fs);
+			WRITE(p, "%s %s %s vec3 v_color1;\n", shading, compat.varying_fs, colorPrecision);
 		}
 		if (enableFog) {
 			*uniformMask |= DIRTY_FOGCOLOR;
 			WRITE(p, "uniform vec3 u_fogcolor;\n");
 		}
-		WRITE(p, "%s %s float v_fogdepth;\n", compat.varying_fs, highpFog ? "highp" : "mediump");
+		if (screenLinear) {
+			WRITE(p, "%s highp vec2 v_fogdepth;\n", compat.varying_fs);
+		} else {
+			WRITE(p, "%s %s float v_fogdepth;\n", compat.varying_fs, highpFog ? "highp" : "mediump");
+		}
 		if (doTexture) {
 			WRITE(p, "%s %s vec3 v_texcoord;\n", compat.varying_fs, highpTexcoord ? "highp" : "mediump");
 		}
@@ -522,7 +539,19 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 		WRITE(p, "void main() {\n");
 	}
 
-	if (compat.shaderLanguage == HLSL_D3D11) {
+	if (screenLinear) {
+		// w is 1 where the vertex shader didn't scale.
+		const char *in = compat.shaderLanguage == HLSL_D3D11 ? "In." : "";
+		const char *scale = doFlatShading ? "" : " * invW";
+		WRITE(p, "  highp float invW = 1.0 / %sv_fogdepth.y;\n", in);
+		WRITE(p, "  lowp vec4 %s = %sv_color0%s;\n", color0Name, in, scale);
+		if (lmode) {
+			WRITE(p, "  lowp vec3 %s = %sv_color1%s;\n", color1Name, in, scale);
+		}
+		if (enableFog) {
+			WRITE(p, "  highp float %s = %sv_fogdepth.x * invW;\n", fogName, in);
+		}
+	} else if (compat.shaderLanguage == HLSL_D3D11) {
 		WRITE(p, "  vec4 v_color0 = In.v_color0;\n");
 		if (lmode) {
 			WRITE(p, "  vec3 v_color1 = In.v_color1;\n");
@@ -530,6 +559,9 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 		if (enableFog) {
 			WRITE(p, "  float v_fogdepth = In.v_fogdepth;\n");
 		}
+	}
+
+	if (compat.shaderLanguage == HLSL_D3D11) {
 		if (doTexture) {
 			WRITE(p, "  vec3 v_texcoord = In.v_texcoord;\n");
 		}
@@ -563,12 +595,12 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 
 	if (isModeClear) {
 		// Clear mode does not allow any fancy shading.
-		WRITE(p, "  vec4 v = v_color0;\n");
+		WRITE(p, "  vec4 v = %s;\n", color0Name);
 	} else {
 		const char *secondary = "";
 		// Secondary color for specular on top of texture
 		if (lmode) {
-			WRITE(p, "  vec4 s = vec4(v_color1, 0.0);\n");
+			WRITE(p, "  vec4 s = vec4(%s, 0.0);\n", color1Name);
 			secondary = " + s";
 		}
 
@@ -667,6 +699,14 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 							WRITE(p, "  vec4 t = %s(tex, %s.xy%s);\n", compat.texture, texcoord, lodBias);
 						}
 					}
+				}
+				if (id.Bit(FS_BIT_TRUNCATE_BILINEAR)) {
+					// The PSP's bilinear filter weighs the texels in 1/16ths and truncates each lerp to 8 bits (see SampleLinear
+					// in GPU/Software/Sampler.cpp), while the GPU keeps the fraction, which the output then rounds to nearest.
+					// Rounding down here makes them agree on all but a few pixels, though not bit for bit: the two truncations
+					// can lose more than one step between them. The small offset keeps a value that's exactly on a step, as
+					// when all four texels are the same, from dropping a step through float error.
+					WRITE(p, "  t = floor(t * 255.0 + 0.01) * (1.0 / 255.0);\n");
 				}
 				break;
 			case ShaderDepalMode::SMOOTHED:
@@ -847,6 +887,11 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 					p.C("  int component = int(uv_round.x) & 1;\n");
 					p.C("  uv_round.x = floor(uv_round.x * 0.5);\n");
 				}
+				// When the CPU found that every pixel of the draw reads the same byte, use that. A center that error moves
+				// across the byte edge then reads the neighboring pixel's byte, which looks the same, not another channel.
+				p.C("  if ((u_depal_mask_shift_off_fmt & 0x08000000u) != 0u) {\n");
+				p.C("    component = int((u_depal_mask_shift_off_fmt >> 28u) & 3u);\n");
+				p.C("  }\n");
 				p.C("  uv_round = (uv_round + 0.5) / tsize;\n");
 				// The byte decodes below are exact in fp32, but the product rounding in fp16 makes 16 of 256 bytes come out one low.
 				p.F("  %s vec4 t = ", prec).SampleTexture2D("tex", "uv_round").C(";\n");
@@ -877,12 +922,46 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 					break;
 				}
 				p.C("  index = int(((uint(index) >> ((u_depal_mask_shift_off_fmt >> 0x8u) & 0xFFu)) & (u_depal_mask_shift_off_fmt & 0xFFu)) | (((u_depal_mask_shift_off_fmt >> 0x10u) & 0xFFu) << 0x4u));\n");
-				p.C("  t = ").LoadTexture2D("pal", "ivec2(index, 0)", 0).C(";\n");
+				if (shaderDepalFmt == GE_FORMAT_565 || shaderDepalFmt == GE_FORMAT_5551) {
+					// The CPU checked that the CLUT is a ramp over the high byte's indices and that the index is the
+					// byte itself. Look it up at the byte's average value under dithering, blue on top of green's top
+					// bits: each truncated field comes out half a step below its exact value on average.
+					p.C("  if ((u_depal_mask_shift_off_fmt & 0x40000000u) != 0u && component == 1) {\n");
+					if (shaderDepalFmt == GE_FORMAT_565) {
+						// 8 * (blue / 8 - 0.5) + (green / 32 - 0.5), with the channels in 0-255.
+						p.F("    %s float smoothIndex = clamp(t.z * 255.0 + t.y * (255.0 / 32.0) - 4.5, 0.0, 255.0);\n", prec);
+						p.C("    int rampBase = 0;\n");
+						p.C("    int rampTop = 255;\n");
+					} else {
+						// 4 * (blue / 8 - 0.5) + (green / 64 - 0.5).
+						p.F("    %s float smoothIndex = clamp(t.z * 127.5 + t.y * (255.0 / 64.0) - 2.5, 0.0, 127.0);\n", prec);
+						p.C("    int rampBase = index & 0x80;\n");
+						p.C("    int rampTop = 127;\n");
+					}
+					p.C("    int index0 = int(smoothIndex);\n");
+					p.C("    int index1 = min(index0 + 1, rampTop);\n");
+					p.C("    vec4 c0 = ").LoadTexture2D("pal", "ivec2(rampBase + index0, 0)", 0).C(";\n");
+					p.C("    vec4 c1 = ").LoadTexture2D("pal", "ivec2(rampBase + index1, 0)", 0).C(";\n");
+					p.C("    t = mix(c0, c1, smoothIndex - float(index0));\n");
+					p.C("  } else {\n");
+					p.C("    t = ").LoadTexture2D("pal", "ivec2(index, 0)", 0).C(";\n");
+					p.C("  }\n");
+				} else {
+					p.C("  t = ").LoadTexture2D("pal", "ivec2(index, 0)", 0).C(";\n");
+				}
+				if (id.Bit(FS_BIT_TRUNCATE_BILINEAR)) {
+					// This mode samples one texel even when the game asks for bilinear filtering. The PSP's filter
+					// truncates (see the OFF case above), so over a smooth texture it comes out at about the nearest
+					// texel's color less a step. Taking that step off makes a game that compares the result exactly
+					// agree with the PSP nearly everywhere, without four lookups. Alpha is left alone, so that opaque
+					// stays opaque.
+					p.C("  t.rgb = max(t.rgb - splat3(1.0 / 255.0), splat3(0.0));\n");
+				}
 				break;
 			}
 			}
 
-			WRITE(p, "  vec4 p = v_color0;\n");
+			WRITE(p, "  vec4 p = %s;\n", color0Name);
 
 			if (texFunc != GE_TEXFUNC_REPLACE) {
 				WRITE(p, "  t.a = max(t.a, u_texNoAlphaMul.x);\n");
@@ -927,11 +1006,11 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 			}
 		} else {
 			// No texture mapping
-			WRITE(p, "  vec4 v = v_color0%s;\n", secondary);
+			WRITE(p, "  vec4 v = %s%s;\n", color0Name, secondary);
 		}
 
 		if (enableFog) {
-			WRITE(p, "  float fogCoef = clamp(v_fogdepth, 0.0, 1.0);\n");
+			WRITE(p, "  float fogCoef = clamp(%s, 0.0, 1.0);\n", fogName);
 			WRITE(p, "  v.rgb = mix(u_fogcolor, v.rgb, fogCoef);\n");
 		}
 
@@ -1200,18 +1279,26 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 		}
 	}
 
+	// With EXT_shader_framebuffer_fetch, fragColor0 is inout. Adreno 506 (driver V@145) reads it back wrong once
+	// the shader has written it (packing it for the write mask came out black), so build the color in a local.
+	const char *fragColor0 = compat.fragColor0;
+	if (fetchFramebuffer && compat.lastFragData && !strcmp(compat.lastFragData, fragColor0)) {
+		WRITE(p, "  vec4 outColor0;\n");
+		fragColor0 = "outColor0";
+	}
+
 	switch (stencilToAlpha) {
 	case REPLACE_ALPHA_DUALSOURCE:
-		WRITE(p, "  %s = vec4(v.rgb, %s);\n", compat.fragColor0, replacedAlpha);
+		WRITE(p, "  %s = vec4(v.rgb, %s);\n", fragColor0, replacedAlpha);
 		WRITE(p, "  %s = vec4(0.0, 0.0, 0.0, v.a);\n", compat.fragColor1);
 		break;
 
 	case REPLACE_ALPHA_YES:
-		WRITE(p, "  %s = vec4(v.rgb, %s);\n", compat.fragColor0, replacedAlpha);
+		WRITE(p, "  %s = vec4(v.rgb, %s);\n", fragColor0, replacedAlpha);
 		break;
 
 	case REPLACE_ALPHA_NO:
-		WRITE(p, "  %s = v;\n", compat.fragColor0);
+		WRITE(p, "  %s = v;\n", fragColor0);
 		break;
 
 	default:
@@ -1221,10 +1308,10 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 
 	switch (simulateLogicOpType) {
 	case LOGICOPTYPE_ONE:
-		WRITE(p, "  %s.rgb = splat3(1.0);\n", compat.fragColor0);
+		WRITE(p, "  %s.rgb = splat3(1.0);\n", fragColor0);
 		break;
 	case LOGICOPTYPE_INVERT:
-		WRITE(p, "  %s.rgb = splat3(1.0) - %s.rgb;\n", compat.fragColor0, compat.fragColor0);
+		WRITE(p, "  %s.rgb = splat3(1.0) - %s.rgb;\n", fragColor0, fragColor0);
 		break;
 	case LOGICOPTYPE_NORMAL:
 		break;
@@ -1236,7 +1323,7 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 
 	// Final color computed - apply logic ops and bitwise color write mask, through shader blending, if specified.
 	if (colorWriteMask || replaceLogicOp) {
-		WRITE(p, "  highp uint v32 = packUnorm4x8%s(%s);\n", packSuffix, compat.fragColor0);
+		WRITE(p, "  highp uint v32 = packUnorm4x8%s(%s);\n", packSuffix, fragColor0);
 		WRITE(p, "  highp uint d32 = packUnorm4x8%s(destColor);\n", packSuffix);
 
 		// v32 is both the "s" to the logical operation, and the value that we'll merge to the destination with masking later.
@@ -1268,11 +1355,14 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 			else
 				WRITE(p, "  v32 = (v32 & u_colorWriteMask & 0x00FFFFFFu) | (d32 & (~u_colorWriteMask | 0xFF000000u));\n");
 		}
-		WRITE(p, "  %s = unpackUnorm4x8%s(v32);\n", compat.fragColor0, packSuffix);
+		WRITE(p, "  %s = unpackUnorm4x8%s(v32);\n", fragColor0, packSuffix);
 	}
 
 	if (blueToAlpha) {
-		WRITE(p, "  %s = vec4(0.0, 0.0, 0.0, %s.z);  // blue to alpha\n", compat.fragColor0, compat.fragColor0);
+		WRITE(p, "  %s = vec4(0.0, 0.0, 0.0, %s.z);  // blue to alpha\n", fragColor0, fragColor0);
+	}
+	if (fragColor0 != compat.fragColor0) {
+		WRITE(p, "  %s = %s;\n", compat.fragColor0, fragColor0);
 	}
 
 	if (fsDepthClamp || fsMinmaxDiscard) {
@@ -1308,6 +1398,13 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 		// Writing depth prevents the bug for both vendors, even with depth_unchanged specified.
 		// This doesn't make a ton of sense, but empirically does work.
 		WRITE(p, "  gl_FragDepth = gl_FragCoord.z;\n");
+	}
+
+	if (shaderDepthEqual) {
+		// The other half of the EQUAL test, which the hardware does as GEQUAL: what's in front of the depth fails.
+		// With some slack, far less than a step of the PSP's 16-bit Z.
+		WRITE(p, "  if (%s > texelFetch(depthCopy, ivec3(ivec2(gl_FragCoord.xy), 0), 0).x + (0.125 / 65536.0)) DISCARD;\n",
+			writeDepth ? "gl_FragDepth" : "gl_FragCoord.z");
 	}
 
 	if (compat.shaderLanguage == HLSL_D3D11) {

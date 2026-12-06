@@ -1,6 +1,7 @@
 set(ARMIPS_REGEXP OFF CACHE BOOL "" FORCE)
 set(ARMIPS_LIBRARY_ONLY ON CACHE BOOL "" FORCE)
-if(WIN32)
+if(WIN32 OR USE_LIBNX)
+	# ghc::filesystem doesn't know the Switch.
 	set(ARMIPS_USE_STD_FILESYSTEM ON CACHE BOOL "" FORCE)
 endif()
 
@@ -27,9 +28,24 @@ endif()
 # We also disable the list_cpu_features binary.
 add_subdirectory(cmake/cpu_features EXCLUDE_FROM_ALL)
 
+# Android Studio's sync collects compiler flags (including -include-pch) before the PCH is built,
+# so every sync reports a missing cmake_pch.hxx.pch.
+if(ANDROID)
+	set(ENABLE_PCH OFF CACHE BOOL "" FORCE)
+endif()
+
 set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
 set(ENABLE_GLSLANG_INSTALL OFF)
+
+# When compiling for the Switch (libnx), fake UNIX for glslang to compile Unix's OSDependent
+if (USE_LIBNX)
+	set(UNIX ON CACHE BOOL "" FORCE)
+endif()
 add_subdirectory(glslang EXCLUDE_FROM_ALL)
+if (USE_LIBNX)
+	unset(UNIX CACHE)
+endif()
+
 add_subdirectory(snappy)
 add_subdirectory(lua-build)
 add_subdirectory(at3_standalone)
@@ -63,6 +79,10 @@ set(aemu_postoffice_client_obj
 	aemu_postoffice/client/mutex_impl_cpp.cpp
 	aemu_postoffice/client/delay_impl_cpp.cpp
 	aemu_postoffice/client/log_impl_ppsspp.cpp
+	aemu_postoffice/client/list.c
+	aemu_postoffice/client/enet.c
+	aemu_postoffice/adhocctl/client/adhocctl.c
+	aemu_postoffice/adhocctl/client/adhocctl_mem.c
 )
 
 if(WIN32)
@@ -71,7 +91,7 @@ if(WIN32)
 	)
 endif()
 
-if(LINUX OR ANDROID OR MACOSX OR IOS OR BSD)
+if(LINUX OR ANDROID OR MACOSX OR IOS OR BSD OR USE_LIBNX)
 	list(APPEND aemu_postoffice_client_obj
 		aemu_postoffice/client/sock_impl_linux.c
 	)
@@ -80,6 +100,33 @@ endif()
 add_library(aemu_postoffice_client STATIC
 	${aemu_postoffice_client_obj}
 )
+
+set(aemu_postoffice_server_obj
+	aemu_postoffice/server_cpp/server.cpp
+	aemu_postoffice/server_cpp/session.cpp
+	aemu_postoffice/server_cpp/semaphore.cpp
+	aemu_postoffice/server_cpp/log.cpp
+	aemu_postoffice/server_cpp/common.cpp
+	aemu_postoffice/server_cpp/enet.cpp
+	aemu_postoffice/server_cpp/snapshot.cpp
+)
+
+if(WIN32)
+	list(APPEND aemu_postoffice_server_obj
+		aemu_postoffice/server_cpp/native_socket_windows.cpp
+	)
+endif()
+
+if(LINUX OR ANDROID OR MACOSX OR IOS OR BSD OR USE_LIBNX)
+	list(APPEND aemu_postoffice_server_obj
+		aemu_postoffice/server_cpp/native_socket_linux.cpp
+	)
+endif()
+
+add_library(aemu_postoffice_server STATIC
+	${aemu_postoffice_server_obj}
+)
+
 
 set(FT_REQUIRE_ZLIB OFF CACHE BOOL "" FORCE)
 set(FT_REQUIRE_BZIP2 OFF CACHE BOOL "" FORCE)

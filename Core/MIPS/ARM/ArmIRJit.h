@@ -33,15 +33,15 @@ namespace MIPSComp {
 
 class ArmJitBackend : public ArmGen::ARMXCodeBlock, public IRNativeBackend {
 public:
-	ArmJitBackend(JitOptions &jo, IRBlockCache &blocks);
+	ArmJitBackend(JitOptions &jo);
 	~ArmJitBackend();
 
 	bool DescribeCodePtr(const u8 *ptr, std::string &name) const override;
 
 	void GenerateFixedCode(MIPSState *mipsState) override;
-	bool CompileBlock(IRBlockCache *irBlockCache, int block_num) override;
+	bool CompileBlock(int block_num, u32 startPC, const IRInst *instructions, int count) override;
 	void ClearAllBlocks() override;
-	void InvalidateBlock(IRBlockCache *irBlockCache, int block_num) override;
+	void InvalidateBlock(int block_num) override;
 
 protected:
 	void GetFixedCodeLabels(std::vector<IRNativeFixedCodeLabel> &labels) const override;
@@ -96,6 +96,7 @@ private:
 	void CompIR_Generic(IRInst inst) override;
 	void CompIR_HiLo(IRInst inst) override;
 	void CompIR_Interpret(IRInst inst) override;
+	void CompIR_KernelLoadStore(IRInst inst) override;
 	void CompIR_Load(IRInst inst) override;
 	void CompIR_LoadShift(IRInst inst) override;
 	void CompIR_Logic(IRInst inst) override;
@@ -133,6 +134,8 @@ private:
 	const u8 *applyRoundingMode_ = nullptr;
 	// See GenerateArmVfpuDotCall().
 	const u8 *vfpuDot_ = nullptr;
+	// For a kernel load or store at a hardware register, by op from LoadKernel8 (see CompIR_KernelLoadStore).
+	const u8 *kernelLoadStore_[8]{};
 
 	int jitStartOffset_ = 0;
 	int compilingBlockNum_ = -1;
@@ -144,7 +147,7 @@ private:
 class ArmIRJit : public IRNativeJit {
 public:
 	ArmIRJit(MIPSState *mipsState)
-		: IRNativeJit(mipsState), armBackend_(jo, blocks_) {
+		: IRNativeJit(mipsState), armBackend_(jo) {
 		Init(armBackend_);
 	}
 

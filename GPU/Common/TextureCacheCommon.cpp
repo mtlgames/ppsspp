@@ -51,8 +51,6 @@
 
 // If a texture hasn't been seen for this many frames, get rid of it.
 #define TEXTURE_KILL_AGE 200
-#define TEXTURE_KILL_AGE_LOWMEM 60
-// Not used in lowmem mode.
 #define TEXTURE_SECOND_KILL_AGE 100
 // Used when there are multiple CLUT variants of a texture, to avoid blowing up memory. See #10418
 // We should change this to do shader-based palette expansion.
@@ -63,8 +61,16 @@
 // Try to be prime to other decimation intervals.
 #define TEXCACHE_DECIMATION_INTERVAL 13
 
-#define TEXCACHE_MIN_PRESSURE 16 * 1024 * 1024  // Total in VRAM
-#define TEXCACHE_SECOND_MIN_PRESSURE 4 * 1024 * 1024
+// Below these sizes (in host memory, see EstimateTexMemoryUsage) nothing is evicted. Above them, textures
+// that haven't been used for the kill age are. A single 2048x2048 replacement is 16MB.
+#define TEXCACHE_MIN_PRESSURE 128 * 1024 * 1024
+#define TEXCACHE_SECOND_MIN_PRESSURE 32 * 1024 * 1024
+
+// Decimate() only evicts textures unused for TEXTURE_SECOND_KILL_AGE frames, so a texture rewritten many
+// times per frame fills the secondary cache with versions faster than they age. Above either of these,
+// the least recently used ones go right away.
+#define TEXCACHE_SECOND_MAX_BYTES 128 * 1024 * 1024
+#define TEXCACHE_SECOND_MAX_ENTRIES 4096
 
 static bool MatchFramebuffer(const TextureDefinition &entry, VirtualFramebuffer *framebuffer, u32 texaddrOffset, RasterChannel channel, bool useBufferedRendering, FramebufferMatchInfo *matchInfo);
 static bool GetBestFramebufferCandidate(FramebufferManagerCommon *fbManager, const TextureDefinition &entry, u32 texAddrOffset, AttachCandidate *bestCandidate, const char *context);
@@ -265,8 +271,9 @@ SamplerCacheKey TextureCacheCommon::GetSamplingParams(int maxLevel, const TexCac
 	bool useReplacerFiltering = false;
 	// (Not for indices that the shader colors, filtering them would mix up the palette entries.)
 	if (entry && replacer_.Enabled() && entry->replacedTexture && !(entry->status & TexStatus::CLUT8_INDEXED)) {
-		// If replacement textures have multiple mip levels, enforce mip filtering.
-		if (entry->replacedTexture->State() == ReplacementState::ACTIVE && entry->replacedTexture->NumLevels() > 1) {
+		// If replacement textures have multiple mip levels, enforce mip filtering. Not if only one got
+		// uploaded, as with a fake mipmap change.
+		if (entry->replacedTexture->State() == ReplacementState::ACTIVE && entry->replacedTexture->NumLevels() > 1 && !(entry->status & TexStatus::NO_MIPS)) {
 			key.mipEnable = true;
 			key.mipFilt = 1;
 			key.maxLevel = 9 * 256;
@@ -277,7 +284,7 @@ SamplerCacheKey TextureCacheCommon::GetSamplingParams(int maxLevel, const TexCac
 		useReplacerFiltering = entry->replacedTexture->ForceFiltering(&forceFiltering);
 	}
 	if (!useReplacerFiltering) {
-		switch (g_Config.iTexFiltering) {
+		switch (GetTextureFilteringSetting()) {
 		case TEX_FILTER_AUTO:
 			// Follow what the game wants. We just do a single heuristic change to avoid bleeding of wacky color test colors
 			// in higher resolution (used by some games for sprites, and they accidentally have linear filter on).
@@ -367,7 +374,7 @@ SamplerCacheKey GetFramebufferSamplingParams(const GEState &gstate, u16 bufferWi
 	key.texture3d = false;
 
 	// Filtering overrides from replacements or settings.
-	switch ((TextureFiltering)g_Config.iTexFiltering) {
+	switch ((TextureFiltering)GetTextureFilteringSetting()) {
 	case TEX_FILTER_AUTO:
 	case TEX_FILTER_AUTO_MAX_QUALITY:
 		if (pixelMapped) {
@@ -502,7 +509,7 @@ void TextureCacheCommon::UpdateMaxSeenV(TexCacheEntry *entry, bool throughMode) 
 	if (entry->cluthash != 0 && entry->maxSeenV == 0) {
 		const u64 cachekeyMin = (u64)(entry->addr & 0x3FFFFFFF) << 32;
 		const u64 cachekeyMax = cachekeyMin + (1ULL << 32);
-		for (auto it = cache_.lower_bound(cachekeyMin), end = cache_.upper_bound(cachekeyMax); it != end; ++it) {
+		for (auto it = cache_.Map().lower_bound(cachekeyMin), end = cache_.Map().upper_bound(cachekeyMax); it != end; ++it) {
 			// They should all be the same, just make sure we take any that has already increased.
 			// This is for a new texture.
 			if (it->second->maxSeenV != 0) {
@@ -534,7 +541,7 @@ void TextureCacheCommon::UpdateMaxSeenV(TexCacheEntry *entry, bool throughMode) 
 	if (entry->cluthash != 0) {
 		const u64 cachekeyMin = (u64)(entry->addr & 0x3FFFFFFF) << 32;
 		const u64 cachekeyMax = cachekeyMin + (1ULL << 32);
-		for (auto it = cache_.lower_bound(cachekeyMin), end = cache_.upper_bound(cachekeyMax); it != end; ++it) {
+		for (auto it = cache_.Map().lower_bound(cachekeyMin), end = cache_.Map().upper_bound(cachekeyMax); it != end; ++it) {
 			it->second->maxSeenV = entry->maxSeenV;
 		}
 	}
@@ -576,7 +583,9 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 		// A texture with an indexed replacement for the GPU gets its colors in the shader too.
 		const bool gpuIndexed = isClut8Or4 && !gpuIndexedKeys_.empty() && clutRenderAddress_ == 0xFFFFFFFF &&
 			gpuIndexedKeys_.count(TexCacheEntry::CacheKey(texaddr, texFormat, dim, 0)) != 0;
-		if (isClut8Or4 && ((PSP_CoreParameter().compat.flags().TextureCLUTInShader && !replacer_.Enabled()) || gpuIndexed)) {
+		// The shader looks the index up with integer ops, which GLSL 1.00 doesn't have.
+		const bool shaderCanLookUp = draw_->GetShaderLanguageDesc().bitwiseOps;
+		if (isClut8Or4 && shaderCanLookUp && ((PSP_CoreParameter().compat.flags().TextureCLUTInShader && !replacer_.Enabled()) || gpuIndexed)) {
 			if (clutLastFormat_ != gstate.clutformat) {
 				// We update here because the clut format can be specified after the load.
 				// TODO: Unify this as far as possible (I think only GLES backend really needs its own implementation due to different component order).
@@ -607,14 +616,14 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 	u8 maxLevel = gstate.getTextureMaxLevel();
 	const bool swizzled = gstate.isTextureSwizzled();
 
-	TexCache::iterator entryIter = cache_.find(cachekey);
+	TexCache::const_iterator entryIter = cache_.Map().find(cachekey);
 
 	// Note: It's necessary to reset needshadertexclamp, for otherwise DIRTY_TEXCLAMP won't get set later.
 	// Should probably revisit how this works..
 	gstate_c.SetNeedShaderTexclamp(false);
 	gstate_c.skipDrawReason &= ~SKIPDRAW_BAD_FB_TEXTURE;
 
-	if (entryIter != cache_.end()) {
+	if (entryIter != cache_.Map().end()) {
 		TexCacheEntry *entry = entryIter->second.get();
 
 		// Validate the texture still matches the cache entry.
@@ -646,11 +655,15 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 			reason = "scaling";
 		}
 
-		if (match && (entry->status & TexStatus::TO_REPLACE) && replacementTimeThisFrame_ < replacementFrameBudgetSeconds_) {
+		if (match && (entry->status & TexStatus::TO_REPLACE)) {
 			int w0 = gstate.getTextureWidth(0);
 			int h0 = gstate.getTextureHeight(0);
 			int d0 = 1;
 			if (entry->replacedTexture) {
+				// Polling is cheap, so it's done every time. Only rebuilding the texture waits for the frame's
+				// budget, otherwise whatever used up the budget early in each frame could keep the textures
+				// drawn after it from ever getting their replacements.
+				const bool canRebuild = replacementTimeThisFrame_ < replacementFrameBudgetSeconds_;
 				PollReplacement(entry, &w0, &h0, &d0);
 				// This texture is pending a replacement load.
 				// So check the replacer if it's reached a conclusion.
@@ -660,16 +673,24 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 					DEBUG_LOG(Log::TexReplacement, "No replacement for texture %dx%d", w0, h0);
 					entry->status &= ~TexStatus::TO_REPLACE;
 					if (g_Config.bSaveNewTextures) {
-						// Load it once more to actually save it. Since we don't set STATUS_TO_REPLACE, we won't end up looping.
-						match = false;
-						reason = "replacing";
+						if (canRebuild) {
+							// Load it once more to actually save it. Since we don't set STATUS_TO_REPLACE, we won't end up looping.
+							match = false;
+							reason = "replacing";
+						} else {
+							entry->status |= TexStatus::TO_REPLACE;
+						}
 					}
 					break;
 				case ReplacementState::ACTIVE:
 					// There is now replacement data available!
-					// Just reload the texture to process the replacement.
-					match = false;
-					reason = "replacing";
+					// Just reload the texture to process the replacement, or try again next time.
+					if (canRebuild) {
+						match = false;
+						reason = "replacing";
+					} else {
+						entry->status |= TexStatus::TO_REPLACE;
+					}
 					break;
 				default:
 					// We'll just wait for a result.
@@ -705,6 +726,11 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 				rehash = true;
 			}
 
+			// The PPGe atlas is host data, not in emulated memory, and never changes.
+			if (entry->status & TexStatus::IS_PPGE_ATLAS) {
+				rehash = false;
+			}
+
 			// got one!
 			VERBOSE_LOG(Log::TexCache, "%08x: Texture found in cache. Rehash flag = %d", texaddr, (int)rehash);
 
@@ -713,7 +739,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 
 			if (rehash) {
 				// Update in case any of these changed.
-				entry->bufw = bufw;
+				cache_.SetBufw(entry, bufw);
 				if (entry->cluthash != cluthash) {
 					WARN_LOG(Log::TexCache, "Mysterious cluthash miss: %08x vs %08x", entry->cluthash, cluthash);
 				}
@@ -751,15 +777,17 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 					if (entry->cluthash != 0) {
 						const u64 cachekeyMin = (u64)(entry->addr & 0x3FFFFFFF) << 32;
 						const u64 cachekeyMax = cachekeyMin + (1ULL << 32);
-						for (auto it = cache_.lower_bound(cachekeyMin), end = cache_.upper_bound(cachekeyMax); it != end; ++it) {
+						for (auto it = cache_.Map().lower_bound(cachekeyMin), end = cache_.Map().upper_bound(cachekeyMax); it != end; ++it) {
 							if (it->second->cluthash != entry->cluthash) {
 								it->second->status |= TexStatus::HASH_RECHECK;
 							}
 						}
 					}
 
-					// Release the texture from the cache entry, since we're about to throw it away.
-					entryIter->second.release();
+					// Take it out of the cache, since we're about to throw it away. Erasing the slot too, since the
+					// framebuffer match below can return before it's refilled.
+					cache_.Release(entryIter);
+					entryIter = cache_.Map().end();
 
 					const u64 secondKeyOld = (u64)entry->fullhash | ((u64)cluthash << 32);
 
@@ -773,6 +801,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 							secondCache_[secondKeyOld].reset(entry);
 							// Forget the entry.
 							entry = nullptr;
+							LimitSecondCache();
 						} else {
 							// This is expected with video, multiple black frames for example. However, shouldn't really happen much with
 							// other stuff like Gran Turismo or Gods Eater font rendering unless there are hash collisions..
@@ -807,13 +836,13 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 							// updating the address as appropriate.
 							TexCacheEntry *secondEntry = secondIterNew->second.release();
 							secondCache_.erase(secondIterNew);
-							entryIter->second.reset(secondEntry);  // Here we move it into the main cache.
 							entry = secondEntry;
 							// Make sure the address is correct.
 							if (entry->addr != texaddr) {
 								DEBUG_LOG(Log::TexCache, "%08x: Texture matched with secondary cache entry with hash %08x at other address %08x. Updating address.", texaddr, newFullHash, entry->addr);
 								entry->addr = texaddr;
 							}
+							cache_.Insert(cachekey, entry);  // Here we move it into the main cache.
 							return ApplyTextureFinish(entry, doBind);
 						} else {
 							DEBUG_LOG(Log::TexCache, "%08x: Entry in secondary cache not suitable, ignoring and creating new: %08x (%dx%d)", texaddr, newFullHash, w, h);
@@ -827,10 +856,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 							DEBUG_LOG(Log::TexCache, "%08x: No entry for hash %08x in secondary cache, creating new in main cache.", texaddr, newFullHash);
 						}
 					}
-					// The slot was released above. Erase it, since the framebuffer match below can return before it's refilled.
-					cache_.erase(entryIter);
 					entry = nullptr;
-					entryIter = cache_.end();
 				} else {
 					// The texture didn't change after checking the hash, so we can just use it as-is.
 					return ApplyTextureFinish(entry, doBind);
@@ -844,13 +870,13 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 			// Wasn't a match even in format. Let's just delete it right away, since we know we need to rebuild it,
 			// and it's unlikely that putting it in the secondary cache will do us any good. We do that for things we rehash, though.
 			ReleaseTexture(entryIter->second.get(), true);
-			cache_.erase(entryIter);
-			entryIter = cache_.end();  // make sure we don't look at it again.
+			cache_.Erase(entryIter);
+			entryIter = cache_.Map().end();  // make sure we don't look at it again.
 			entry = nullptr;
 		}
 		// If we fall out here, the iterator must be gone and entry must be nullptr.
 		_dbg_assert_(entry == nullptr);
-		_dbg_assert_(entryIter == cache_.end());
+		_dbg_assert_(entryIter == cache_.Map().end());
 	}
 
 	// No texture found when looking up the key, or changed (depending on entry).
@@ -897,7 +923,13 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 
 	VERBOSE_LOG(Log::TexCache, "No texture in cache for %08x, decoding...", texaddr);
 	TexCacheEntry *entry = new TexCacheEntry{};
-	cache_[cachekey].reset(entry);
+	entry->addr = texaddr;
+	entry->dim = dim;
+	entry->format = texFormat;
+	entry->maxLevel = maxLevel;
+	entry->bufw = bufw;
+	entry->cluthash = cluthash;
+	cache_.Insert(cachekey, entry);
 	entry->status = {};
 	if (isPPGE) {
 		// It's the builtin font texture.
@@ -914,12 +946,12 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 		const u64 cachekeyMax = cachekeyMin + (1ULL << 32);
 
 		int found = 0;
-		for (auto it = cache_.lower_bound(cachekeyMin), end = cache_.upper_bound(cachekeyMax); it != end; ++it) {
+		for (auto it = cache_.Map().lower_bound(cachekeyMin), end = cache_.Map().upper_bound(cachekeyMax); it != end; ++it) {
 			found++;
 		}
 
 		if (found >= TEXTURE_CLUT_VARIANTS_MIN) {
-			for (auto it = cache_.lower_bound(cachekeyMin), end = cache_.upper_bound(cachekeyMax); it != end; ++it) {
+			for (auto it = cache_.Map().lower_bound(cachekeyMin), end = cache_.Map().upper_bound(cachekeyMax); it != end; ++it) {
 				it->second->status |= TexStatus::MANY_CLUT_VARIANTS;
 			}
 
@@ -927,13 +959,6 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 		}
 	}
 
-	// We have to decode it, let's setup the cache entry first.
-	entry->addr = texaddr;
-	entry->dim = dim;
-	entry->format = texFormat;
-	entry->maxLevel = maxLevel;
-	entry->bufw = bufw;
-	entry->cluthash = cluthash;
 	if (clutInShader) {
 		entry->status |= TexStatus::CLUT8_INDEXED;
 	}
@@ -965,10 +990,20 @@ TextureApplyResult TextureCacheCommon::ApplyTextureFinish(TexCacheEntry *entry, 
 	const bool isVideo = (entry->status & TexStatus::VIDEO) != 0;
 	gstate_c.SetTextureIsVideo(isVideo);
 	if (isVideo) {
-		// Restrict sampling to the 480x272 frame (see CalcTexClamp), since with the forced linear
+		// Restrict sampling to the frame (see CalcTexClamp), since with the forced linear
 		// filtering, whatever is next to it in memory bleeds in at the edges.
 		gstate_c.curTextureXOffset = 0;
 		gstate_c.curTextureYOffset = 0;
+		const u32 bytesPerPixel = textureBitsPerPixel[entry->format] / 8;
+		const u32 rowBytes = (u32)entry->bufw * bytesPerPixel;
+		const int videoRows = rowBytes ? (int)(gpu->VideoBytesFrom(entry->addr) / rowBytes) : 0;
+		const int videoColumns = bytesPerPixel ? (int)(gpu->VideoRowBytesFrom(entry->addr, rowBytes) / bytesPerPixel) : 0;
+		if (videoRows != gstate_c.videoRows || videoColumns != gstate_c.videoColumns) {
+			gstate_c.videoRows = videoRows;
+			gstate_c.videoColumns = videoColumns;
+			// The clamp, and whether the shader clamps or wraps, depend on it.
+			gstate_c.Dirty(DIRTY_TEXCLAMP | DIRTY_FRAGMENTSHADER_STATE);
+		}
 		gstate_c.SetNeedShaderTexclamp(true);
 	}
 	gstate_c.SetTextureIsArray(false);  // Ordinary 2D textures still aren't used by array view in VK. We probably might as well, though, at this point..
@@ -1121,7 +1156,7 @@ void TextureCacheCommon::Decimate(const TexCacheEntry *const exceptThisOne, bool
 		const u32 had = cacheSizeEstimate;
 
 		ForgetLastTexture();
-		for (TexCache::iterator iter = cache_.begin(); iter != cache_.end(); ) {
+		for (TexCache::const_iterator iter = cache_.Map().begin(); iter != cache_.Map().end(); ) {
 			if (iter->second.get() == exceptThisOne) {
 				++iter;
 				continue;
@@ -1132,7 +1167,7 @@ void TextureCacheCommon::Decimate(const TexCacheEntry *const exceptThisOne, bool
 				DEBUG_LOG(Log::TexCache, "Decimating cached texture at %08x (hash: %08x)", iter->second->addr, iter->second->fullhash);
 				cacheSizeEstimate -= iter->second->EstimateTexMemoryUsage();
 				ReleaseTexture(iter->second.get(), true);
-				iter = cache_.erase(iter);
+				iter = cache_.Erase(iter);
 			} else {
 				++iter;
 			}
@@ -1171,6 +1206,37 @@ void TextureCacheCommon::Decimate(const TexCacheEntry *const exceptThisOne, bool
 	replacer_.Decimate(forcePressure ? ReplacerDecimateMode::FORCE_PRESSURE : ReplacerDecimateMode::NEW_FRAME);
 }
 
+void TextureCacheCommon::LimitSecondCache() {
+	// Summing the sizes walks the whole cache, so only do it every so often.
+	if (secondCache_.size() < TEXCACHE_SECOND_MAX_ENTRIES && (secondCache_.size() & 31) != 0) {
+		return;
+	}
+	s64 sizeEstimate = SecondCacheSizeEstimate();
+	if (secondCache_.size() < TEXCACHE_SECOND_MAX_ENTRIES && sizeEstimate < TEXCACHE_SECOND_MAX_BYTES) {
+		return;
+	}
+
+	// Down to half, so this doesn't run again on the next few inserts.
+	std::vector<TexCache::iterator> byAge;
+	byAge.reserve(secondCache_.size());
+	for (TexCache::iterator iter = secondCache_.begin(); iter != secondCache_.end(); ++iter) {
+		byAge.push_back(iter);
+	}
+	std::sort(byAge.begin(), byAge.end(), [](const TexCache::iterator &a, const TexCache::iterator &b) {
+		return a->second->lastFrame < b->second->lastFrame;
+	});
+	const size_t had = secondCache_.size();
+	for (TexCache::iterator iter : byAge) {
+		if (secondCache_.size() <= TEXCACHE_SECOND_MAX_ENTRIES / 2 && sizeEstimate <= TEXCACHE_SECOND_MAX_BYTES / 2) {
+			break;
+		}
+		sizeEstimate -= iter->second->EstimateTexMemoryUsage();
+		ReleaseTexture(iter->second.get(), true);
+		secondCache_.erase(iter);
+	}
+	DEBUG_LOG(Log::TexCache, "Second texture cache over its limit, dropped %d of %d textures", (int)(had - secondCache_.size()), (int)had);
+}
+
 bool TextureCacheCommon::IsVideo(u32 texaddr) const {
 	return gpu->IsVideo(texaddr);
 }
@@ -1202,7 +1268,7 @@ void TextureCacheCommon::NotifyFramebuffer(VirtualFramebuffer *framebuffer, Fram
 		u64 cacheKeyEnd = (u64)fb_endAddr << 32;
 
 		// Color - no need to look in the mirrors.
-		for (auto it = cache_.lower_bound(cacheKey), end = cache_.upper_bound(cacheKeyEnd); it != end; ++it) {
+		for (auto it = cache_.Map().lower_bound(cacheKey), end = cache_.Map().upper_bound(cacheKeyEnd); it != end; ++it) {
 			it->second->status |= TexStatus::FRAMEBUFFER_OVERLAP;
 			gpuStats.perFrame.numTextureInvalidationsByFramebuffer++;
 		}
@@ -1212,11 +1278,11 @@ void TextureCacheCommon::NotifyFramebuffer(VirtualFramebuffer *framebuffer, Fram
 			// Games don't use 0x04400000 as far as I know - it has no swizzle effect so kinda useless.
 			cacheKey = (u64)z_addr << 32;
 			cacheKeyEnd = (u64)z_endAddr << 32;
-			for (auto it = cache_.lower_bound(cacheKey | 0x200000), end = cache_.upper_bound(cacheKeyEnd | 0x200000); it != end; ++it) {
+			for (auto it = cache_.Map().lower_bound(cacheKey | 0x200000), end = cache_.Map().upper_bound(cacheKeyEnd | 0x200000); it != end; ++it) {
 				it->second->status |= TexStatus::FRAMEBUFFER_OVERLAP;
 				gpuStats.perFrame.numTextureInvalidationsByFramebuffer++;
 			}
-			for (auto it = cache_.lower_bound(cacheKey | 0x600000), end = cache_.upper_bound(cacheKeyEnd | 0x600000); it != end; ++it) {
+			for (auto it = cache_.Map().lower_bound(cacheKey | 0x600000), end = cache_.Map().upper_bound(cacheKeyEnd | 0x600000); it != end; ++it) {
 				it->second->status |= TexStatus::FRAMEBUFFER_OVERLAP;
 				gpuStats.perFrame.numTextureInvalidationsByFramebuffer++;
 			}
@@ -1725,9 +1791,12 @@ bool TextureCacheCommon::GetCurrentClutBuffer(GPUDebugBuffer &buffer) {
 	return true;
 }
 
-// Host memory usage, not PSP memory usage.
+// Host memory usage, not PSP memory usage. Level 0 only.
 u32 TexCacheEntry::EstimateTexMemoryUsage() const {
-	// TODO: This does not take into account the HD remaster's larger textures.
+	return hostMemorySize != 0 ? hostMemorySize : EstimatePSPSizeMemoryUsage();
+}
+
+u32 TexCacheEntry::EstimatePSPSizeMemoryUsage() const {
 	const u8 dimW = ((dim >> 0) & 0xf);
 	const u8 dimH = ((dim >> 8) & 0xf);
 
@@ -1760,7 +1829,7 @@ u32 TexCacheEntry::EstimateTexMemoryUsage() const {
 
 const size_t TextureCacheCommon::CacheSizeEstimate() const {
 	s64 cacheSizeEstimate = 0;
-	for (auto &[_ , value] : cache_) {
+	for (auto &[_ , value] : cache_.Map()) {
 		cacheSizeEstimate += value->EstimateTexMemoryUsage();
 	}
 	return cacheSizeEstimate;
@@ -1916,7 +1985,7 @@ static TextureAlpha DecodeDXTBlocks(uint8_t *out, int outPitch, uint32_t texaddr
 	const uint32_t neededBlocks = SourceExtent(rowBlocks, blocksPerRow, blockRows);
 
 	if (!Memory::IsValidRange(texaddr, neededBlocks * sizeof(DXTBlock))) {
-		ERROR_LOG_REPORT(Log::TexCache, "DXT%d texture extends beyond valid RAM: %08x + %d x %d (w=%d)", n, texaddr, bufw, h, w);
+		ERROR_LOG(Log::TexCache, "DXT%d texture extends beyond valid RAM: %08x + %d x %d (w=%d)", n, texaddr, bufw, h, w);
 		const uint32_t limited = Memory::ClampValidSizeAt(texaddr, neededBlocks * sizeof(DXTBlock));
 		// Drop block rows until the last one's blocks fit too. This might land on 0, but try to
 		// decode what we can (might even be how the PSP behaves.)
@@ -2044,7 +2113,7 @@ TextureAlpha TextureCacheCommon::DecodeTextureLevel(u8 *out, int outPitch, GETex
 	const uint32_t rows = swizzled ? ((h + 7) & ~7) : h;
 	const uint32_t neededBytes = (bpp * SourceExtent(w, bufw, rows) + 7) / 8;
 	if (bytesPerRow > 0 && !isPPGE && !Memory::IsValidRange(texaddr, neededBytes)) {
-		ERROR_LOG_REPORT(Log::TexCache, "Texture extends beyond valid RAM: %08x + %d x %d (w=%d)", texaddr, bufw, h, w);
+		ERROR_LOG(Log::TexCache, "Texture extends beyond valid RAM: %08x + %d x %d (w=%d)", texaddr, bufw, h, w);
 		const uint32_t limited = Memory::ClampValidSizeAt(texaddr, neededBytes);
 		// Drop rows until the last one's w texels fit too, not just its bufw stride.
 		const uint32_t availableTexels = (limited * 8) / bpp;
@@ -2386,6 +2455,9 @@ void TextureCacheCommon::ApplySampler(const TextureApplyResult &result, bool fla
 	} else {
 		samplerKey = GetSamplingParams(0, nullptr, flatZ, pixelMapped);
 	}
+	// Only when the texture is filtered both ways: the shader can't tell magnification from minification, and a
+	// nearest sample must stay exact.
+	gstate_c.SetTruncateBilinear(PSP_CoreParameter().compat.flags().TruncateBilinear && samplerKey.minFilt && samplerKey.magFilt);
 	ApplySamplerByKey(samplerKey);
 }
 
@@ -2453,6 +2525,34 @@ static bool CanUseSmoothDepal(const GEState &gstate, GEBufferFormat framebufferF
 		}
 	}
 	return false;
+}
+
+static bool ClutRampCovers(const ClutTexture &clutTexture, int start, int length) {
+	for (int i = 0; i < ClutTexture::MAX_RAMPS; i++) {
+		if (clutTexture.rampStarts[i] == start && clutTexture.rampLengths[i] >= length) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// CLUT8 reading a 16-bit framebuffer: the high byte holds the top of blue and below it the top bits of green
+// (and in 5551, alpha above). If the CLUT is a smooth ramp over the indices that byte reaches, we can interpolate
+// it from the full-precision channels, standing in for the dither that smooths the steps on the PSP.
+// SOCOM FTB3 does this for a brightness pass over the screen.
+static bool CanUseSmoothClut8(const GEState &gstate, GEBufferFormat framebufferFormat, const ClutTexture &clutTexture) {
+	if (gstate.getClutIndexShift() != 0 || gstate.getClutIndexMask() != 0xFF || gstate.getClutIndexStartPos() != 0) {
+		return false;
+	}
+	switch (framebufferFormat) {
+	case GE_FORMAT_565:
+		return ClutRampCovers(clutTexture, 0, 256);
+	case GE_FORMAT_5551:
+		// The alpha bit picks a half, each of which has to be a ramp.
+		return ClutRampCovers(clutTexture, 0, 128) && ClutRampCovers(clutTexture, 128, 128);
+	default:
+		return false;
+	}
 }
 
 void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer, GETextureFormat texFormat, RasterChannel channel) {
@@ -2532,9 +2632,11 @@ void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer
 			ApplySamplerByKey(samplerKey);
 
 			ShaderDepalMode mode = ShaderDepalMode::NORMAL;
+			bool smoothClut8 = false;
 			if (texFormat == GE_TFMT_CLUT8) {
 				mode = ShaderDepalMode::CLUT8;
 				smoothedDepal = false;  // just in case
+				smoothClut8 = clutRenderAddress_ == 0xFFFFFFFF && CanUseSmoothClut8(gstate, fbFormat, clutTexture);
 				// The shader picks the byte out of each pixel in PSP units, which it gets from u_texclamp.
 				gstate_c.SetNeedShaderTexclamp(true);
 			} else if (smoothedDepal) {
@@ -2543,6 +2645,7 @@ void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer
 
 			gstate_c.Dirty(DIRTY_DEPAL | DIRTY_FRAGMENTSHADER_STATE);
 			gstate_c.SetShaderDepal(mode, fbFormat);
+			gstate_c.depalSmoothClut8 = smoothClut8;
 
 			const u32 bytesPerColor = clutFormat == GE_CMODE_32BIT_ABGR8888 ? sizeof(u32) : sizeof(u16);
 			const u32 clutTotalColors = clutMaxBytes_ / bytesPerColor;
@@ -2760,7 +2863,7 @@ void TextureCacheCommon::DeviceRestore(Draw::DrawContext *draw) {
 
 void TextureCacheCommon::Clear(bool delete_them) {
 	textureShaderCache_.Clear();
-	for (TexCache::iterator iter = cache_.begin(); iter != cache_.end(); ++iter) {
+	for (TexCache::const_iterator iter = cache_.Map().begin(); iter != cache_.Map().end(); ++iter) {
 		ReleaseTexture(iter->second.get(), delete_them);
 	}
 	// In case the setting was changed, we ALWAYS clear the secondary cache (enabled or not.)
@@ -2769,10 +2872,14 @@ void TextureCacheCommon::Clear(bool delete_them) {
 	}
 	if (cache_.size() + secondCache_.size()) {
 		INFO_LOG(Log::TexCache, "Texture cached cleared from %d (s: %d) textures", (int)cache_.size(), (int)secondCache_.size());
-		cache_.clear();
+		cache_.Clear();
 		secondCache_.clear();
 	}
 
+	ReleaseDynamicClut();
+}
+
+void TextureCacheCommon::ReleaseDynamicClut() {
 	if (dynamicClutFbo_) {
 		dynamicClutFbo_->Release();
 		dynamicClutFbo_ = nullptr;
@@ -2781,8 +2888,17 @@ void TextureCacheCommon::Clear(bool delete_them) {
 		dynamicClutTemp_->Release();
 		dynamicClutTemp_ = nullptr;
 	}
-	// The dynamic CLUT lived in the framebuffers released above. Fall back to the RAM copy until the next LoadClut.
+	// The dynamic CLUT lived in framebuffers that are going away. Fall back to the RAM copy until the next LoadClut.
 	clutRenderAddress_ = 0xFFFFFFFF;
+}
+
+void TextureCacheCommon::RecheckAllAfterLoad() {
+	// Decoding them all again stutters, while hashing finds the ones that are still the same. The
+	// secondary cache is keyed by hash, so it's fine as it is.
+	for (auto &iter : cache_.Map()) {
+		iter.second->status |= TexStatus::HASH_RECHECK;
+	}
+	ReleaseDynamicClut();
 }
 
 // One type of texture update can happen without the involvement of the CPU: Block transfers.
@@ -2810,22 +2926,83 @@ void TextureCacheCommon::Invalidate(u32 addr, int size, GPUInvalidationType type
 		}
 	}
 
-	const u64 startKey = (u64)(addr - LARGEST_TEXTURE_SIZE) << 32;
-	u64 endKey = (u64)(addr + size + LARGEST_TEXTURE_SIZE) << 32;
-	if (endKey < startKey) {
-		endKey = (u64)-1;
-	}
+	// Tell every texture that overlaps to rehash. Only those starting at most LARGEST_TEXTURE_SIZE before addr, like
+	// the walk over the map this replaces.
+	const u32 searchStart = addr - std::min(addr, (u32)LARGEST_TEXTURE_SIZE);
+	cache_.ForEachOverlapping(searchStart, addr, addr_end, [](TexCacheEntry *entry) {
+		entry->status |= TexStatus::HASH_RECHECK;
+	});
+}
 
-	// We just loop through all textures in range, and tell them to rehash.
-	for (TexCache::iterator iter = cache_.lower_bound(startKey), end = cache_.upper_bound(endKey); iter != end; ++iter) {
-		auto &entry = iter->second;
-		u32 texAddr = entry->addr;
-		// Intentional underestimate here.
-		u32 texEnd = entry->addr + entry->SizeInRAM() / 2;
-		// Quick check for overlap. Yes the check is right.
-		if (addr < texEnd && addr_end > texAddr) {
-			entry->status |= TexStatus::HASH_RECHECK;
+void TexCacheMap::Insert(u64 key, TexCacheEntry *entry) {
+	std::unique_ptr<TexCacheEntry> &slot = map_[key];
+	_dbg_assert_msg_(!slot, "Texture %08x already in the cache", entry->addr);
+	if (slot) {
+		RemoveRange(slot.get());
+	}
+	slot.reset(entry);
+	AddRange(entry);
+}
+
+TexCache::const_iterator TexCacheMap::Erase(TexCache::const_iterator it) {
+	RemoveRange(it->second.get());
+	return map_.erase(it);
+}
+
+TexCacheEntry *TexCacheMap::Release(TexCache::const_iterator it) {
+	// erase() of an empty range turns it into a non-const iterator, to release the unique_ptr.
+	TexCache::iterator mutableIt = map_.erase(it, it);
+	TexCacheEntry *entry = mutableIt->second.release();
+	RemoveRange(entry);
+	map_.erase(mutableIt);
+	return entry;
+}
+
+void TexCacheMap::Clear() {
+	map_.clear();
+	ranges_.clear();
+	bigRanges_.clear();
+}
+
+void TexCacheMap::SetBufw(TexCacheEntry *entry, u16 bufw) {
+	if (entry->bufw != bufw) {
+		RemoveRange(entry);
+		entry->bufw = bufw;
+		AddRange(entry);
+	}
+}
+
+void TexCacheMap::AddRange(TexCacheEntry *entry) {
+	// Intentional underestimate here.
+	const Range r{ entry->addr, entry->addr + entry->SizeInRAM() / 2, entry };
+	if (r.end - r.start > BIG_RANGE) {
+		bigRanges_.push_back(r);
+		return;
+	}
+	auto it = std::upper_bound(ranges_.begin(), ranges_.end(), r.start, [](u32 a, const Range &other) { return a < other.start; });
+	ranges_.insert(it, r);
+}
+
+void TexCacheMap::RemoveRange(TexCacheEntry *entry) {
+	// Found by its start, unless the entry's addr changed while it was in here, which it mustn't.
+	auto it = std::lower_bound(ranges_.begin(), ranges_.end(), entry->addr, [](const Range &r, u32 a) { return r.start < a; });
+	for (; it != ranges_.end() && it->start == entry->addr; ++it) {
+		if (it->entry == entry) {
+			ranges_.erase(it);
+			return;
 		}
+	}
+	for (auto big = bigRanges_.begin(); big != bigRanges_.end(); ++big) {
+		if (big->entry == entry) {
+			bigRanges_.erase(big);
+			return;
+		}
+	}
+	_dbg_assert_msg_(false, "Texture %08x not found by its address in the range index", entry->addr);
+	// Never leave a pointer to it behind.
+	auto any = std::find_if(ranges_.begin(), ranges_.end(), [entry](const Range &r) { return r.entry == entry; });
+	if (any != ranges_.end()) {
+		ranges_.erase(any);
 	}
 }
 
@@ -3093,6 +3270,14 @@ bool TextureCacheCommon::PrepareBuildTexture(BuildTexturePlan &plan, TexCacheEnt
 		SaveIndexedTexture(entry, plan);
 	}
 
+	// A replacement or upscaled texture takes many times the PSP size, and the decimation in
+	// Decimate() goes by this.
+	if (plan.doReplace) {
+		entry->hostMemorySize = plan.replaced->GetLevelDataSizeAfterCopy(0);
+	} else {
+		entry->hostMemorySize = entry->EstimatePSPSizeMemoryUsage() * plan.scaleFactor * plan.scaleFactor * plan.depth;
+	}
+
 	// Will be filled in again during decode.
 	entry->SetAlphaStatus(TextureAlpha::Any);
 	return true;
@@ -3199,16 +3384,20 @@ void TextureCacheCommon::LoadTextureLevel(TexCacheEntry &entry, uint8_t *data, s
 
 	PROFILE_THIS_SCOPE("decodetex");
 
+	// Replacements and dumps go by the level of the texture we create. With a fake mipmap change,
+	// its level 0 comes from PSP level baseLevelSrc.
+	const int dstLevel = srcLevel - plan.baseLevelSrc;
+
 	if (plan.doReplace) {
-		plan.replaced->GetSize(srcLevel, &w, &h);
+		plan.replaced->GetSize(dstLevel, &w, &h);
 		double replaceStart = time_now_d();
 		if (plan.decodeToClut8) {
 			// Only an indexed replacement for the GPU gets here. The indices go up as they are, as an R8 image.
-			plan.replaced->CopyIndexLevelToPitched(srcLevel, data, dataSize, stride);
+			plan.replaced->CopyIndexLevelToPitched(dstLevel, data, dataSize, stride);
 		} else if (plan.replaced->IsIndexed()) {
-			CopyIndexedReplacementLevel(plan.replaced, srcLevel, data, dataSize, stride);
+			CopyIndexedReplacementLevel(plan.replaced, dstLevel, data, dataSize, stride);
 		} else {
-			plan.replaced->CopyLevelTo(srcLevel, data, dataSize, stride);
+			plan.replaced->CopyLevelTo(dstLevel, data, dataSize, stride);
 		}
 		replacementTimeThisFrame_ += time_now_d() - replaceStart;
 	} else {
@@ -3268,7 +3457,7 @@ void TextureCacheCommon::LoadTextureLevel(TexCacheEntry &entry, uint8_t *data, s
 			replacedInfo.fmt = dstFmt;
 
 			// NOTE: Reading the decoded texture here may be very slow, if we just wrote it to write-combined memory.
-			replacer_.NotifyTextureDecoded(plan.replaced, replacedInfo, pixelData, decPitch, srcLevel, w, h, scaledW, scaledH);
+			replacer_.NotifyTextureDecoded(plan.replaced, replacedInfo, pixelData, decPitch, dstLevel, w, h, scaledW, scaledH);
 		}
 	}
 }

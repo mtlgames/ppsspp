@@ -16,9 +16,31 @@ void MemFault_Init();
 bool MemFault_MayBeResumable();
 void MemFault_IgnoreLastCrash();
 
+// Caps how many bad accesses get ignored per emulated frame, whichever path reports them.
+bool IgnoredBadAccessLimitReached();
+void CountIgnoredBadAccess();
+int MaxIgnoredBadAccessesPerFrame();
+
 // Called by exception handlers. We simply filter out accesses to PSP RAM and otherwise
 // just leave it as-is.
 bool HandleFault(uintptr_t hostAddress, void *context);
+
+// Set while IRInterpret runs its own loads and stores. A fault in those can be stepped over, which the
+// IR interpreter does to halt cleanly instead of crashing. Only the CPU thread runs it.
+extern volatile bool g_inIRInterpreter;
+
+class IRInterpreterFaultScope {
+public:
+	explicit IRInterpreterFaultScope(bool inInterpreter) : prev_(g_inIRInterpreter) {
+		g_inIRInterpreter = inInterpreter;
+	}
+	~IRInterpreterFaultScope() {
+		g_inIRInterpreter = prev_;
+	}
+
+private:
+	bool prev_;
+};
 
 }
 

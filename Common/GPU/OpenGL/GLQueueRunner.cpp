@@ -5,7 +5,6 @@
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/OpenGL/DataFormatGL.h"
 #include "Common/Math/math_util.h"
-#include "Common/VR/PPSSPPVR.h"
 
 #include "Common/Log.h"
 #include "Common/LogReporting.h"
@@ -123,9 +122,9 @@ static std::string GetInfoLog(GLuint name, Getiv getiv, GetLog getLog) {
 	return infoLog;
 }
 
-void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLCalls) {
-	if (skipGLCalls) {
-		// Some bookkeeping still needs to be done.
+void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun) {
+	if (dryRun) {
+		// Steps that will never run (left over at shutdown): only free what they own.
 		for (size_t i = 0; i < steps.size(); i++) {
 			const GLRInitStep &step = steps[i];
 			switch (step.stepType) {
@@ -153,14 +152,8 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 				}
 				break;
 			}
-			case GLRInitStepType::CREATE_PROGRAM:
-			{
-				WARN_LOG(Log::G3D, "CREATE_PROGRAM found with skipGLCalls, not good");
-				break;
-			}
 			case GLRInitStepType::CREATE_SHADER:
 			{
-				WARN_LOG(Log::G3D, "CREATE_SHADER found with skipGLCalls, not good");
 				delete[] step.create_shader.code;
 				break;
 			}
@@ -672,11 +665,8 @@ retry_depth:
 	currentReadHandle_ = fbo->handle;
 }
 
-void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool skipGLCalls, bool keepSteps, bool useVR) {
-	if (skipGLCalls) {
-		if (keepSteps) {
-			return;
-		}
+void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun) {
+	if (dryRun) {
 		// Dry run
 		for (size_t i = 0; i < steps.size(); i++) {
 			const GLRStep &step = *steps[i];
@@ -692,9 +682,6 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 								delete[] c.texture_subimage.data;
 							}
 						}
-						break;
-					case GLRRenderCommand::UNIFORMSTEREOMATRIX:
-						delete[] c.uniformStereoMatrix4.mData;
 						break;
 					default:
 						break;
@@ -741,12 +728,7 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		case GLRStepType::RENDER:
 			renderCount++;
 			profiler_.Begin("RenderPass %s", step.tag);
-			if (IsVREnabled()) {
-				PreprocessStepVR(&step);
-				PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
-			} else {
-				PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
-			}
+			PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
 			profiler_.End();
 			break;
 		case GLRStepType::COPY:
@@ -783,9 +765,7 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		if (frameData.profile.enabled) {
 			frameData.profile.passesString += StepToString(step);
 		}
-		if (!keepSteps) {
-			delete steps[i];
-		}
+		delete steps[i];
 	}
 
 	CHECK_GL_ERROR_IF_DEBUG();
@@ -811,7 +791,7 @@ void GLQueueRunner::PerformBlit(const GLRStep &step) {
 	if (scissorTestOn_) {
 		glDisable(GL_SCISSOR_TEST);
 	}
-	if (gl_extensions.GLES3 || gl_extensions.ARB_framebuffer_object) {
+	if (gl_extensions.blitFramebuffer) {
 		glBlitFramebuffer(srcX1, srcY1, srcX2, srcY2, dstX1, dstY1, dstX2, dstY2, step.blit.aspectMask, step.blit.filter ? GL_LINEAR : GL_NEAREST);
 		CHECK_GL_ERROR_IF_DEBUG();
 #if defined(USING_GLES2) && defined(__ANDROID__)  // We only support this extension on Android, it's not even available on PC.
@@ -1165,28 +1145,6 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 			CHECK_GL_ERROR_IF_DEBUG();
 			break;
 		}
-		case GLRRenderCommand::UNIFORMSTEREOMATRIX:
-		{
-			_dbg_assert_(curProgram);
-			int loc = c.uniformStereoMatrix4.loc ? *c.uniformStereoMatrix4.loc : -1;
-			if (c.uniformStereoMatrix4.name) {
-				loc = curProgram->GetUniformLoc(c.uniformStereoMatrix4.name);
-			}
-			if (loc >= 0) {
-				if (GetVRFBOIndex() == 0) {
-					glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData);
-				} else {
-					glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData + 16);
-				}
-			}
-			if (GetVRFBOIndex() == 1 || GetVRPassesCount() == 1) {
-				// Only delete the data if we're rendering the only or the second eye.
-				// If we delete during the first eye, we get a use-after-free or double delete.
-				delete[] c.uniformStereoMatrix4.mData;
-			}
-			CHECK_GL_ERROR_IF_DEBUG();
-			break;
-		}
 		case GLRRenderCommand::UNIFORMMATRIX:
 		{
 			_dbg_assert_(curProgram);
@@ -1278,19 +1236,35 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 		case GLRRenderCommand::DRAW:
 		{
 			GLRInputLayout *layout = c.draw.inputLayout;
+			if (attrMask != layout->semanticsMask_) {
+				EnableDisableVertexArrays(attrMask, layout->semanticsMask_);
+				attrMask = layout->semanticsMask_;
+			}
+			// Stream 1 first, so stream 0 is left bound.
+			if (layout->stride1) {
+				_dbg_assert_(c.draw.vertexBuffer1 && !c.draw.vertexBuffer1->Mapped());
+				GLuint buf1 = c.draw.vertexBuffer1->buffer_;
+				if (buf1 != curArrayBuffer) {
+					glBindBuffer(GL_ARRAY_BUFFER, buf1);
+					curArrayBuffer = buf1;
+				}
+				for (const auto &entry : layout->entries) {
+					if (entry.stream == 1) {
+						glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride1, (const void *)(c.draw.vertexOffset1 + entry.offset));
+					}
+				}
+			}
 			GLuint buf = c.draw.vertexBuffer->buffer_;
 			_dbg_assert_(!c.draw.vertexBuffer->Mapped());
 			if (buf != curArrayBuffer) {
 				glBindBuffer(GL_ARRAY_BUFFER, buf);
 				curArrayBuffer = buf;
 			}
-			if (attrMask != layout->semanticsMask_) {
-				EnableDisableVertexArrays(attrMask, layout->semanticsMask_);
-				attrMask = layout->semanticsMask_;
-			}
 			for (size_t i = 0; i < layout->entries.size(); i++) {
 				auto &entry = layout->entries[i];
-				glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride, (const void *)(c.draw.vertexOffset + entry.offset));
+				if (entry.stream == 0) {
+					glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride, (const void *)(c.draw.vertexOffset + entry.offset));
+				}
 			}
 			if (c.draw.indexBuffer) {
 				GLuint buf = c.draw.indexBuffer->buffer_;
@@ -1712,9 +1686,6 @@ void GLQueueRunner::PerformBindFramebufferAsRenderTarget(const GLRStep &pass) {
 		fbo_bind_fb_target(false, curFB_->handle);
 	} else {
 		fbo_unbind();
-		if (IsVREnabled()) {
-			BindVRFramebuffer();
-		}
 		// Backbuffer is now bound.
 	}
 	CHECK_GL_ERROR_IF_DEBUG();
@@ -1828,10 +1799,7 @@ void GLQueueRunner::fbo_ext_create(const GLRInitStep &step) {
 #endif
 
 GLenum GLQueueRunner::fbo_get_fb_target(bool read, GLuint **cached) {
-	bool supportsBlit = gl_extensions.ARB_framebuffer_object;
-	if (gl_extensions.IsGLES) {
-		supportsBlit = (gl_extensions.GLES3 || gl_extensions.NV_framebuffer_blit);
-	}
+	bool supportsBlit = gl_extensions.blitFramebuffer || (gl_extensions.IsGLES && gl_extensions.NV_framebuffer_blit);
 
 	// Note: GL_FRAMEBUFFER_EXT and GL_FRAMEBUFFER have the same value, same with _NV.
 	if (supportsBlit) {
@@ -1972,7 +1940,6 @@ const char *RenderCommandToString(GLRRenderCommand cmd) {
 	case GLRRenderCommand::UNIFORM4UI: return "UNIFORM4UI";
 	case GLRRenderCommand::UNIFORM4F: return "UNIFORM4F";
 	case GLRRenderCommand::UNIFORMMATRIX: return "UNIFORMMATRIX";
-	case GLRRenderCommand::UNIFORMSTEREOMATRIX: return "UNIFORMSTEREOMATRIX";
 	case GLRRenderCommand::TEXTURESAMPLER: return "TEXTURESAMPLER";
 	case GLRRenderCommand::TEXTURELOD: return "TEXTURELOD";
 	case GLRRenderCommand::VIEWPORT: return "VIEWPORT";

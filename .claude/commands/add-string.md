@@ -5,6 +5,9 @@ argument-hint: <Section> "<Key>" ["<English string>"]
 
 Add and/or translate a PPSSPP UI string.
 
+**Before anything else, read docs/translations.md in full** - in particular "Writing a good
+translation", which this skill only summarizes.
+
 What was asked for: `$ARGUMENTS`
 
 Work out three things from that, and **say which values you settled on before you touch anything**:
@@ -36,6 +39,12 @@ Follow the workflow in docs/translations.md. Run langtool from
      translated - each language file has already made those choices, so follow them.
 
    Say briefly what you found before you start translating.
+
+   Then translate by the principles in "Writing a good translation" in docs/translations.md (read
+   it): natural target-language phrasing and grammar over word-for-word; translate what the
+   setting *does*, interpreting where a literal rendering would be opaque; balance accuracy with
+   comprehension, but never change numbers, ranges or defaults; use the current, established word
+   for recent computer terms; and reuse the terminology the file already uses.
 
 2. Write the translations to a scratch file outside the repo, in this shape:
 
@@ -70,7 +79,7 @@ Follow the workflow in docs/translations.md. Run langtool from
    translations, check what you're about to replace first. The section has to exist already.
 
 4. `cargo run -- add-new-key "<Section>" "<Key>"` - **always, every language file ends up with the
-   key.** This writes `Key = Key` (plain English, no `# same as English` marker, so it still reads
+   key.** This writes the English string from `en_US.ini` (no `# same as English` marker, so it still reads
    as outstanding work) into every language you skipped, and leaves the ones you translated alone.
    A missing key would fall back to the English string at runtime anyway, but then it looks exactly
    like a translated one in the files, and translators can't see what's left to do.

@@ -215,6 +215,16 @@ enum class ClipInfoFlags {
 	DepthClampFragment = 16,
 	MinMaxZClip = 32,
 	MinMaxZDiscard = 64,
+	CpuCull = 128,
+	// The CPU lit the vertices of the triangles it clipped (DecVtxFormat::cpuLit). Only passed to the shader ID
+	// computation, at flush.
+	CpuLit = 256,
+	// A skinned draw, whose Z range is only known once it's decoded: at flush, it gets MinMaxZDiscard if it reaches
+	// past the depth range (DrawEngineCommon::CheckSkinnedMinMaxZ).
+	MinMaxZCheck = 512,
+	// With GPU_USE_SCREEN_LINEAR_COLOR: no vertex is behind the near plane, so the GPU doesn't clip there and the
+	// draw can interpolate colors linearly in screen space (VS_BIT_SCREEN_LINEAR).
+	NoNearClip = 1024,
 };
 ENUM_CLASS_BITOPS(ClipInfoFlags);
 

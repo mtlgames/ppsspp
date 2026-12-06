@@ -69,6 +69,8 @@ Result g_lastResult;
 
 void RunJob(Job *job) {
 	SetCurrentThreadName("GamePacker");
+	// Games in Android's scoped storage are read and written through JNI.
+	AndroidJNIThreadContext jniContext;
 	INFO_LOG(Log::Loader, "GamePacker: %s %s -> %s", job->toISO ? "Extracting" : "Compressing", job->file.c_str(), job->writeOutput.c_str());
 
 	auto progress = [job](float p) {
@@ -391,17 +393,16 @@ public:
 		if (HasFocus()) style = dc.GetTheme().itemFocusedStyle;
 		if (down_) style = dc.GetTheme().itemDownStyle;
 		if (!IsEnabled()) style = dc.GetTheme().itemDisabledStyle;
-		DrawBG(dc, style);
+		DrawBG(dc, style, dc.GetTheme().choiceRoundRadius);
 
 		const float iconX = bounds_.x + 30.0f;
 		dc.Draw()->DrawImage(ImageID(checked_ ? "I_RADIO_SELECTED" : "I_RADIO_EMPTY"), iconX, bounds_.centerY(), 1.0f, style.fgColor, ALIGN_CENTER);
 
 		const float textX = bounds_.x + 60.0f;
 		const float textW = bounds_.w - 70.0f;
-		dc.SetFontStyle(dc.GetTheme().uiFont);
-		dc.DrawTextRectSqueeze(title_, Bounds(textX, bounds_.y + 6.0f, textW, 32.0f), style.fgColor, ALIGN_VCENTER);
+		dc.DrawTextRectSqueeze(dc.GetTheme().uiFont, title_, Bounds(textX, bounds_.y + 6.0f, textW, 32.0f), style.fgColor, ALIGN_VCENTER);
 		dc.SetFontScale(0.7f, 0.7f);
-		dc.DrawTextRectSqueeze(description_, Bounds(textX, bounds_.y + 36.0f, textW, 28.0f), alphaMul(style.fgColor, 0.75f), ALIGN_VCENTER);
+		dc.DrawTextRectSqueeze(dc.GetTheme().uiFont, description_, Bounds(textX, bounds_.y + 36.0f, textW, 28.0f), alphaMul(style.fgColor, 0.75f), ALIGN_VCENTER);
 		dc.SetFontScale(1.0f, 1.0f);
 	}
 
@@ -441,17 +442,20 @@ void GamePackPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	auto ga = GetI18NCategory(I18NCat::GAME);
 
 	choices_.clear();
-	LinearLayout *list = parent->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
-	list->SetSpacing(0.0f);
+	// The options scroll when the window is too short. The checkbox and buttons below stay put.
+	ScrollView *scroll = parent->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f)));
+	PopupChoiceGroupList *list = scroll->Add(new PopupChoiceGroupList());
+
+	ChoiceGroup *choices = list->Add(new ChoiceGroup());
 	for (size_t i = 0; i < options_.size(); i++) {
-		PackOptionView *view = list->Add(new PackOptionView(options_[i].title, options_[i].description));
+		PackOptionView *view = choices->Add(new PackOptionView(options_[i].title, options_[i].description));
 		view->OnClick.Add([this, i](UI::EventParams &) {
 			Select((int)i);
 		});
 		choices_.push_back(view);
 	}
 
-	parent->Add(new CheckBox(&keepOriginal_, ga->T("Keep the original file")));
+	parent->Add(new ChoiceGroup())->Add(new CheckBox(&keepOriginal_, ga->T("Keep the original file")));
 
 	if (!options_.empty()) {
 		Select(std::clamp(selected_, 0, (int)options_.size() - 1));

@@ -521,13 +521,20 @@ bool GPUCommonHW::PresentedThisFrame() const {
 	return framebufferManager_->PresentedThisFrame();
 }
 
+void GPUCommonHW::SetPresentationOutput(const OutputParams *output) {
+	framebufferManager_->SetPresentationOutput(output);
+}
+
+bool GPUCommonHW::PresentsToOtherOutput() const {
+	return framebufferManager_->PresentsToOtherOutput();
+}
+
 void GPUCommonHW::DoState(PointerWrap &p) {
 	GPUCommon::DoState(p);
 
-	// TODO: Some of these things may not be necessary.
 	// None of these are necessary when saving.
 	if (p.mode == p.MODE_READ && !PSP_CoreParameter().frozen) {
-		textureCache_->Clear(true);
+		textureCache_->RecheckAllAfterLoad();
 
 		gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
 		framebufferManager_->DestroyAllFBOs();
@@ -569,12 +576,21 @@ u32 GPUCommonHW::CheckGPUFeatures() const {
 		features |= GPU_USE_CLIP_DISTANCE;
 	}
 
+	// With clip distances too, the GPU clips and culls draws crossing the Z planes, as long as the near plane is on
+	// the min Z (see TestBoundingBoxFast). Otherwise the CPU does (DrawEngineCommon::ClipCullPrims).
 	if (draw_->GetDeviceCaps().maxCullDistances >= 1) {
 		features |= GPU_USE_CULL_DISTANCE;
 	}
 
 	if (draw_->GetDeviceCaps().fragmentShaderFullPrecisionFloat) {
 		features |= GPU_USE_FULL_PRECISION_IN_FRAGMENT;
+		if (PSP_CoreParameter().compat.flags().ScreenLinearColors) {
+			features |= GPU_USE_SCREEN_LINEAR_COLOR;
+		}
+	}
+
+	if (draw_->GetDeviceCaps().fragmentShaderDepthWriteSupported) {
+		features |= GPU_USE_FRAGMENT_DEPTH_WRITE;
 	}
 
 	if (draw_->GetDeviceCaps().depthClampSupported) {
@@ -772,25 +788,13 @@ void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) 
 bool GPUCommonHW::FramebufferDirty() {
 	if (!framebufferManager_)
 		return true;
-	VirtualFramebuffer *vfb = framebufferManager_->GetDisplayVFB();
-	if (vfb) {
-		bool dirty = vfb->dirtyAfterDisplay;
-		vfb->dirtyAfterDisplay = false;
-		return dirty;
-	}
-	return true;
+	return framebufferManager_->ConsumeDisplayDirty(false);
 }
 
 bool GPUCommonHW::FramebufferReallyDirty() {
 	if (!framebufferManager_)
 		return true;
-	VirtualFramebuffer *vfb = framebufferManager_->GetDisplayVFB();
-	if (vfb) {
-		bool dirty = vfb->reallyDirtyAfterDisplay;
-		vfb->reallyDirtyAfterDisplay = false;
-		return dirty;
-	}
-	return true;
+	return framebufferManager_->ConsumeDisplayDirty(true);
 }
 
 void GPUCommonHW::ExecuteOp(u32 op, u32 diff) {
@@ -864,11 +868,13 @@ void GPUCommonHW::Execute_VertexTypeSkinning(u32 op, u32 diff) {
 		gstate_c.Dirty(DIRTY_RASTER_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_FRAGMENTSHADER_STATE);
 }
 
+static DrawnBounds ScissorBounds() {
+	return DrawnBounds{ gstate.getScissorX1(), gstate.getScissorY1(), gstate.getScissorX2() + 1, gstate.getScissorY2() + 1 };
+}
+
 void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// This drives all drawing. All other state we just buffer up, then we apply it only
 	// when it's time to draw. As most PSP games set state redundantly ALL THE TIME, this is a huge optimization.
-
-	PROFILE_THIS_SCOPE("execprim");
 
 	FlushImm();
 	UpdateMatrixProducts();
@@ -886,6 +892,12 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// Update cached framebuffer format.
 	// We store it in the cache so it can be modified for blue-to-alpha, next.
 	gstate_c.framebufFormat = gstate.FrameBufFormat();
+
+	const u32 count = op & 0xFFFF;
+	// Draws nothing, and the vertex address doesn't have to be valid (NFS Most Wanted sends one with it 0 every frame).
+	if (count == 0) {
+		return;
+	}
 
 	if (!Memory::IsValidAddress(gstate_c.vertexAddr)) {
 		ERROR_LOG(Log::G3D, "Bad vertex address %08x!", gstate_c.vertexAddr);
@@ -932,7 +944,6 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 		vertexCost_ = EstimatePerVertexCost();
 	}
 
-	const u32 count = op & 0xFFFF;
 	// Must check this after SetRenderFrameBuffer so we know SKIPDRAW_NON_DISPLAYED_FB.
 	if (gstate_c.skipDrawReason & (SKIPDRAW_SKIPFRAME | SKIPDRAW_NON_DISPLAYED_FB)) {
 		// Rough estimate, not sure what's correct.
@@ -944,6 +955,8 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	}
 
 	CheckDepthUsage(vfb);
+	framebufferManager_->RebuildStencilIfPending(vfb);
+	framebufferManager_->CheckMaskCopy(vfb);
 
 	const void *verts = Memory::GetPointerUnchecked(gstate_c.vertexAddr);
 	const void *inds = nullptr;
@@ -969,9 +982,19 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	uint32_t vertTypeID = GetVertTypeID(vertexType, gstate.getUVGenMode());
 	VertexDecoder *decoder = drawEngineCommon_->GetVertexDecoder(vertTypeID);
 
-	// This is the check from #21678 for Evangelion JO.
+	// Nothing is mapped past the end of RAM or VRAM, so a draw running off the end would fault on the first read.
+	if (!IsValidDrawRange(gstate_c.vertexAddr, gstate_c.indexAddr, count, vertexType, decoder->VertexSize())) {
+		ERROR_LOG(Log::G3D, "Bad vertex range %08x (%d verts of %d bytes)!", gstate_c.vertexAddr, count, decoder->VertexSize());
+		return;
+	}
+
+	// This is the check from #21678 for Evangelion JO, whose menu text is rendered into small framebuffers
+	// that are then used as textures, so they need to reach memory on the first frame.
+	// Only for buffers smaller than the screen. A partial readback of a screen-sized one leaves a strip of
+	// stale pixels in VRAM, which GTA's Japanese versions then display for a few frames when pausing (#21802).
 	// TODO: Make this less specific.
-	if (gstate.isModeThrough() && gstate.isTextureMapEnabled() && gstate.getColorMask() != 0xFFFFFFFF &&
+	if (vfb && (vfb->width < 480 || vfb->height < 272) &&
+		gstate.isModeThrough() && gstate.isTextureMapEnabled() && gstate.getColorMask() != 0xFFFFFFFF &&
 		gstate.getScissorX1() == 0 && gstate.getScissorY1() == 0 && Memory::IsVRAMAddress(gstate.getFrameBufAddress())) {
 		int safeWidth;
 		int safeHeight;
@@ -984,9 +1007,11 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// Through mode early-out. Very beneficial for Fate Extra CCC (very beneficial there due to avoiding texture loads)
 	// Also we take the opportunity to check for flat draws, where we can detect sprites (to fix filter artifacts).
 	ClipInfoFlags flags{};
+	const bool tracksSelfTexture = vfb && PSP_CoreParameter().compat.flags().SelfTextureCopyTracksDraws;
+	DrawnBounds drawnBounds{};
 	if (gstate.isModeThrough()) {
 		int bytesRead = 0;
-		if (!drawEngineCommon_->TestBoundingBoxThrough(prim, verts, inds, count, decoder, vertexType, &bytesRead, &flags)) {
+		if (!drawEngineCommon_->TestBoundingBoxThrough(prim, verts, inds, count, decoder, vertexType, &bytesRead, &flags, tracksSelfTexture ? &drawnBounds : nullptr)) {
 			gpuStats.perFrame.numCulledDraws++;
 			int cycles = vertexCost_ * count;
 			gpuStats.perFrame.vertexGPUCycles += cycles;
@@ -997,8 +1022,23 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 		}
 		cyclesExecuted += EstimateFillCycles(prim, verts, inds, count, decoder, vertexType);
 	}
+	if (tracksSelfTexture) {
+		// The bounding box test reads the first morph frame's positions, unskinned.
+		if (!gstate.isModeThrough() || (vertexType & (GE_VTYPE_WEIGHT_MASK | GE_VTYPE_MORPHCOUNT_MASK)) != 0) {
+			drawnBounds = ScissorBounds();
+		}
+		NoteSelfTextureDraw(vfb, drawnBounds);
+	}
+	if (draw_->GetBugs().Has(Draw::Bugs::EQUAL_DEPTH_TEST_BROKEN)) {
+		UpdateShaderDepthEqual();
+	}
+	if (PSP_CoreParameter().compat.flags().TolerantDepthEqual) {
+		UpdateTolerantDepthEqual();
+	}
 
 	// For now, turn off culling on platforms where we don't have SIMD bounding box tests, like RISC-V.
+	// True means the bounding box test is skipped (through mode, morphing, skinning), not that the draw passed it.
+	// Those get UncheckedClipInfoFlags(), so they're never clipped or culled on the CPU either.
 #if PPSSPP_ARCH(ARM_NEON) || PPSSPP_ARCH(SSE2)
 
 #define PASSES_CULLING ((vertexType & (GE_VTYPE_THROUGH_MASK | GE_VTYPE_MORPHCOUNT_MASK | GE_VTYPE_WEIGHT_MASK)) != 0)
@@ -1016,7 +1056,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	}
 	if (!passCulling && !discardLines) {
 		// Do software culling.
-		if (drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, verts, inds, count, decoder, vertexType, &flags)) {
+		if (drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, verts, inds, count, decoder, vertexType, &flags, drawEngineCommon_->CpuCullSupported())) {
 			passCulling = true;
 		} else {
 			gpuStats.perFrame.numCulledDraws++;
@@ -1025,10 +1065,24 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 
 	int bytesRead = 0;
 
+	// A logic op done in the shader reads a copy of the framebuffer taken when the batch is drawn.
+	const bool readsFramebufferPerDraw = PSP_CoreParameter().compat.flags().SeparateLogicOpDraws && gstate.isLogicOpEnabled() && gstate.getLogicOp() != GE_LOGIC_COPY &&
+		!gstate_c.Use(GPU_USE_LOGIC_OP) && !gstate_c.Use(GPU_USE_FRAMEBUFFER_FETCH);
+
 	// If the first one in a batch passes, let's assume the whole batch passes.
 	// Cuts down on checking, while not losing that much efficiency.
 	bool onePassed = false;
-	if (passCulling) {
+	if (passCulling && readsFramebufferPerDraw && prim == GE_PRIM_RECTANGLES && count > 2 && !inds) {
+		// Its rectangles can overlap too.
+		const int vertexSize = decoder->VertexSize();
+		for (u32 i = 0; i + 1 < count; i += 2) {
+			int rectBytesRead = 0;
+			drawEngineCommon_->SubmitPrim((const u8 *)verts + i * vertexSize, nullptr, prim, 2, decoder, vertTypeID, true, &rectBytesRead, flags);
+			drawEngineCommon_->Flush();
+			bytesRead += rectBytesRead;
+		}
+		canExtend = false;
+	} else if (passCulling) {
 		if (!drawEngineCommon_->SubmitPrim(verts, inds, prim, count, decoder, vertTypeID, true, &bytesRead, flags)) {
 			canExtend = false;
 		}
@@ -1050,6 +1104,11 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	const u32_le *start = (const u32_le *)Memory::GetPointerUnchecked(currentList->pc + 4);
 	const u32_le *src = start;
 	const u32_le *stall = currentList->stall ? (const u32_le *)Memory::GetPointerUnchecked(currentList->stall) : 0;
+	// Without a stall ahead, stop at the end of memory.
+	const u32_le *end = start + Memory::MaxSizeAtAddress(currentList->pc + 4) / 4;
+	if (!stall || stall < start || stall > end) {
+		stall = end;
+	}
 
 	// Optimized submission of sequences of PRIM. Allows us to avoid going through all the mess
 	// above for each one. This can be expanded to support additional games that intersperse
@@ -1057,10 +1116,13 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// between each prim, we just change the triangle winding right here to still be able to join draw calls.
 	constexpr uint32_t vtypeCheckMask = ~GE_VTYPE_WEIGHTCOUNT_MASK;
 
-	if (!useFastRunLoop_)
-		goto bail;  // we're either recording or stepping.
+	if (readsFramebufferPerDraw) {
+		drawEngineCommon_->Flush();
+	}
+	if (!useFastRunLoop_ || readsFramebufferPerDraw || tracksSelfTexture)
+		goto bail;  // we're either recording or stepping, or each draw has to go alone (or be tracked).
 
-	while (src != stall) {
+	while (src < stall) {
 		uint32_t data = *src;
 		switch (data >> 24) {
 		case GE_CMD_PRIM:
@@ -1074,9 +1136,11 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 			bool clockwise = !gstate.isCullEnabled() || gstate.getCullMode() == cullMode;
 			if (canExtend) {
 				// Non-indexed draws can be cheaply merged if vertexAddr hasn't changed, that means the vertices
-				// are consecutive in memory. We also ignore culling here which is not ideal.
+				// are consecutive in memory. We also ignore culling here which is not ideal: the merged draws take
+				// the first one's flags, so one crossing a Z plane after one that doesn't isn't clipped on the CPU.
 				_dbg_assert_((vertexType & GE_VTYPE_IDX_MASK) == GE_VTYPE_IDX_NONE);
-				int commandsExecuted = drawEngineCommon_->ExtendNonIndexedPrim(src, stall, decoder, vertTypeID, clockwise, &bytesRead, isTriangle, flags);
+				const int maxVerts = Memory::MaxSizeAtAddress(gstate_c.vertexAddr) / decoder->VertexSize();
+				int commandsExecuted = drawEngineCommon_->ExtendNonIndexedPrim(src, stall, decoder, vertTypeID, clockwise, &bytesRead, isTriangle, flags, maxVerts);
 				if (!commandsExecuted) {
 					goto bail;
 				}
@@ -1088,14 +1152,12 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 
 			verts = Memory::GetPointerUnchecked(gstate_c.vertexAddr);
 			inds = nullptr;
+			if (!IsValidDrawRange(gstate_c.vertexAddr, gstate_c.indexAddr, count, vertexType, decoder->VertexSize())) {
+				// Bad index or vertex range, leave it to Execute_Prim.
+				goto bail;
+			}
 			if ((vertexType & GE_VTYPE_IDX_MASK) != GE_VTYPE_IDX_NONE) {
-				const u32 indexAddr = gstate_c.indexAddr;
-				const int indexShift = ((vertexType & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT) - 1;
-				if (!Memory::IsValidRange(gstate_c.indexAddr, count << indexShift)) {
-					// Bad index range. Let's give up the fast loop.
-					goto bail;
-				}
-				inds = Memory::GetPointerUnchecked(indexAddr);
+				inds = Memory::GetPointerUnchecked(gstate_c.indexAddr);
 			} else {
 				// We can extend again after submitting a normal draw.
 				canExtend = isTriangle;
@@ -1108,7 +1170,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 			}
 			if (!passCulling) {
 				// Do software culling.
-				if (drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, verts, inds, count, decoder, vertexType, &flags)) {
+				if (drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, verts, inds, count, decoder, vertexType, &flags, drawEngineCommon_->CpuCullSupported())) {
 					passCulling = true;
 				} else {
 					gpuStats.perFrame.numCulledDraws++;
@@ -1220,7 +1282,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 		{
 			// A bone matrix probably. If not we bail.
 			const u32 target = gstate_c.getRelativeAddress(data & 0x00FFFFFC);
-			if (currentList->HardwareCallDepth() < 2 &&
+			if (currentList->HardwareCallDepth() < 2 && Memory::IsValidRange(target, 13 * 4) &&
 				(Memory::ReadUnchecked_U32(target) >> 24) == GE_CMD_BONEMATRIXDATA &&
 				(Memory::ReadUnchecked_U32(target + 11 * 4) >> 24) == GE_CMD_BONEMATRIXDATA &&
 				(Memory::ReadUnchecked_U32(target + 12 * 4) >> 24) == GE_CMD_RET &&
@@ -1294,6 +1356,8 @@ void GPUCommonHW::Execute_Bezier(u32 op, u32 diff) {
 	}
 
 	CheckDepthUsage(vfb);
+	framebufferManager_->RebuildStencilIfPending(vfb);
+	framebufferManager_->CheckMaskCopy(vfb);
 
 	if (!Memory::IsValidAddress(gstate_c.vertexAddr)) {
 		ERROR_LOG(Log::G3D, "Bad vertex address %08x!", gstate_c.vertexAddr);
@@ -1303,16 +1367,17 @@ void GPUCommonHW::Execute_Bezier(u32 op, u32 diff) {
 	const void *control_points = Memory::GetPointerUnchecked(gstate_c.vertexAddr);
 	const void *indices = NULL;
 	const u32 vertType = gstate.vertType;
+	// Nothing is mapped past the end of RAM or VRAM, so this would fault on the first read.
+	if (!IsValidDrawRange(gstate_c.vertexAddr, gstate_c.indexAddr, (op & 0xFF) * ((op >> 8) & 0xFF), vertType, drawEngineCommon_->GetVertexDecoder(GetVertTypeID(vertType, gstate.getUVGenMode()))->VertexSize())) {
+		ERROR_LOG(Log::G3D, "Bad control point range %08x (indices %08x)!", gstate_c.vertexAddr, gstate_c.indexAddr);
+		return;
+	}
 	if ((vertType & GE_VTYPE_IDX_MASK) != GE_VTYPE_IDX_NONE) {
-		if (!Memory::IsValidAddress(gstate_c.indexAddr)) {
-			ERROR_LOG(Log::G3D, "Bad index address %08x!", gstate_c.indexAddr);
-			return;
-		}
 		indices = Memory::GetPointerUnchecked(gstate_c.indexAddr);
 	}
 
 	if (vertTypeIsSkinningEnabled(vertType)) {
-		DEBUG_LOG_REPORT(Log::G3D, "Unusual bezier/spline vtype: %08x, morph: %d, bones: %d", vertType, (vertType & GE_VTYPE_MORPHCOUNT_MASK) >> GE_VTYPE_MORPHCOUNT_SHIFT, vertTypeGetNumBoneWeights(vertType));
+		DEBUG_LOG(Log::G3D, "Unusual bezier/spline vtype: %08x, morph: %d, bones: %d", vertType, (vertType & GE_VTYPE_MORPHCOUNT_MASK) >> GE_VTYPE_MORPHCOUNT_SHIFT, vertTypeGetNumBoneWeights(vertType));
 	}
 
 	// Can't flush after setting gstate_c.submitType below since it'll be a mess - it must be done already.
@@ -1335,6 +1400,16 @@ void GPUCommonHW::Execute_Bezier(u32 op, u32 diff) {
 	// We need to dirty UVSCALEOFFSET here because we look at the submit type when setting that uniform.
 	gstate_c.Dirty(DIRTY_RASTER_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_UVSCALEOFFSET);
 	gstate_c.submitType = SubmitType::BEZIER;
+
+	if (vfb && PSP_CoreParameter().compat.flags().SelfTextureCopyTracksDraws) {
+		NoteSelfTextureDraw(vfb, ScissorBounds());
+	}
+	if (draw_->GetBugs().Has(Draw::Bugs::EQUAL_DEPTH_TEST_BROKEN)) {
+		UpdateShaderDepthEqual();
+	}
+	if (PSP_CoreParameter().compat.flags().TolerantDepthEqual) {
+		UpdateTolerantDepthEqual();
+	}
 
 	int bytesRead = 0;
 	drawEngineCommon_->SubmitCurve(control_points, indices, surface, gstate.vertType, &bytesRead, "bezier");
@@ -1365,6 +1440,8 @@ void GPUCommonHW::Execute_Spline(u32 op, u32 diff) {
 	}
 
 	CheckDepthUsage(vfb);
+	framebufferManager_->RebuildStencilIfPending(vfb);
+	framebufferManager_->CheckMaskCopy(vfb);
 
 	if (!Memory::IsValidAddress(gstate_c.vertexAddr)) {
 		ERROR_LOG(Log::G3D, "Bad vertex address %08x!", gstate_c.vertexAddr);
@@ -1374,11 +1451,12 @@ void GPUCommonHW::Execute_Spline(u32 op, u32 diff) {
 	const void *control_points = Memory::GetPointerUnchecked(gstate_c.vertexAddr);
 	const void *indices = NULL;
 	const u32 vertType = gstate.vertType;
+	// Nothing is mapped past the end of RAM or VRAM, so this would fault on the first read.
+	if (!IsValidDrawRange(gstate_c.vertexAddr, gstate_c.indexAddr, (op & 0xFF) * ((op >> 8) & 0xFF), vertType, drawEngineCommon_->GetVertexDecoder(GetVertTypeID(vertType, gstate.getUVGenMode()))->VertexSize())) {
+		ERROR_LOG(Log::G3D, "Bad control point range %08x (indices %08x)!", gstate_c.vertexAddr, gstate_c.indexAddr);
+		return;
+	}
 	if ((vertType & GE_VTYPE_IDX_MASK) != GE_VTYPE_IDX_NONE) {
-		if (!Memory::IsValidAddress(gstate_c.indexAddr)) {
-			ERROR_LOG(Log::G3D, "Bad index address %08x!", gstate_c.indexAddr);
-			return;
-		}
 		indices = Memory::GetPointerUnchecked(gstate_c.indexAddr);
 	}
 
@@ -1408,6 +1486,16 @@ void GPUCommonHW::Execute_Spline(u32 op, u32 diff) {
 	// We need to dirty UVSCALEOFFSET here because we look at the submit type when setting that uniform.
 	gstate_c.Dirty(DIRTY_RASTER_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_UVSCALEOFFSET);
 	gstate_c.submitType = SubmitType::SPLINE;
+
+	if (vfb && PSP_CoreParameter().compat.flags().SelfTextureCopyTracksDraws) {
+		NoteSelfTextureDraw(vfb, ScissorBounds());
+	}
+	if (draw_->GetBugs().Has(Draw::Bugs::EQUAL_DEPTH_TEST_BROKEN)) {
+		UpdateShaderDepthEqual();
+	}
+	if (PSP_CoreParameter().compat.flags().TolerantDepthEqual) {
+		UpdateTolerantDepthEqual();
+	}
 
 	int bytesRead = 0;
 	drawEngineCommon_->SubmitCurve(control_points, indices, surface, gstate.vertType, &bytesRead, "spline");
@@ -1470,11 +1558,59 @@ void GPUCommonHW::Execute_LoadClut(u32 op, u32 diff) {
 	textureCache_->LoadClut(gstate.getClutAddress(), gstate.getClutLoadBytes(), &recorder_);
 }
 
+// A cached self-texturing copy goes stale where later draws write (see BindFramebufferAsColorTexture). Tracks those
+// draws, and the ones about to be flushed with a draw that takes a copy. Only with SelfTextureCopyTracksDraws.
+void GPUCommonHW::NoteSelfTextureDraw(const VirtualFramebuffer *vfb, DrawnBounds bounds) {
+	const bool hasCopy = framebufferManager_->HasSelfTextureCopy();
+	bool selfTexture = false;
+	if (!hasCopy && gstate.isTextureMapEnabled() && !gstate.isModeClear()) {
+		u32 texAddr = gstate.getTextureAddress(0) & 0x3FFFFFFF;
+		if (Memory::IsVRAMAddress(texAddr)) {
+			texAddr &= 0x041FFFFF;
+		}
+		selfTexture = texAddr >= vfb->fb_address && texAddr < vfb->fb_address + vfb->FbStrideInBytes() * vfb->bufferHeight;
+	}
+	if (!hasCopy && !selfTexture) {
+		return;
+	}
+	bounds.x1 += gstate_c.curRTOffsetX;
+	bounds.x2 += gstate_c.curRTOffsetX;
+	bounds.y1 += gstate_c.curRTOffsetY;
+	bounds.y2 += gstate_c.curRTOffsetY;
+	gstate_c.queuedSelfTextureDraws.Add(bounds);
+	if (hasCopy) {
+		framebufferManager_->NoteDrawAfterSelfTextureCopy(bounds);
+	}
+}
+
+// Only called with Bugs::EQUAL_DEPTH_TEST_BROKEN. Changes to the depth state flush first, so this is the first draw with it.
+void GPUCommonHW::UpdateShaderDepthEqual() {
+	const bool needsShader = gstate.isDepthTestEnabled() && gstate.getDepthTestFunction() == GE_COMP_EQUAL && !gstate.isModeClear() &&
+		framebufferManager_->UseBufferedRendering() && framebufferManager_->GetMSAALevel() == 0;
+	if (needsShader != gstate_c.depthEqualNeedsShader || (!needsShader && gstate_c.shaderDepthEqual)) {
+		gstate_c.depthEqualNeedsShader = needsShader;
+		// The backend decides on shaderDepthEqual.
+		gstate_c.shaderDepthEqual = false;
+		gstate_c.Dirty(DIRTY_BLEND_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_FRAGMENTSHADER_STATE);
+	}
+}
+
+// See TolerantDepthEqual in compat.ini. Changes to the depth state flush first, so this is the first draw with it.
+void GPUCommonHW::UpdateTolerantDepthEqual() {
+	// Exact emulation of EQUAL wins over the tolerance.
+	const bool tolerant = gstate.isDepthTestEnabled() && gstate.getDepthTestFunction() == GE_COMP_EQUAL &&
+		!gstate.isDepthWriteEnabled() && !gstate.isModeThrough() && !gstate_c.depthEqualNeedsShader;
+	if (tolerant != gstate_c.tolerantDepthEqual) {
+		gstate_c.tolerantDepthEqual = tolerant;
+		gstate_c.Dirty(DIRTY_DEPTHSTENCIL_STATE | DIRTY_VIEWPORT_UNIFORMS);
+	}
+}
+
 void GPUCommonHW::Execute_TexFlush(u32 op, u32 diff) {
 	// Games call this when they need the effect of drawing to be visible to texturing.
 	// And for a bunch of other reasons, but either way, this is what we need to do.
 	// It's possible we could also use this as a hint for the texture cache somehow.
-	framebufferManager_->DiscardFramebufferCopy();
+	framebufferManager_->DiscardSelfTextureCopy();
 }
 
 void GPUCommonHW::FlushPendingDrawing() {

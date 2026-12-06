@@ -133,6 +133,10 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	int ls0 = id.Bits(VS_BIT_LS0, 2);
 	int ls1 = id.Bits(VS_BIT_LS1, 2);
 	bool enableLighting = id.Bit(VS_BIT_LIGHTING_ENABLE);
+	// Colors lit on the CPU come in cpulit0 and cpulit1, and are used where cpulit1.a is set.
+	const bool cpuLit = id.Bit(VS_BIT_CPU_LIT) && useHWTransform && enableLighting;
+	// See PVR_UNUSED_DYNAMIC_UBO_OVERRUN: every vertex shader reads the lights UBO, which is bound as dynamic either way.
+	const bool readUnusedLights = compat.shaderLanguage == GLSL_VULKAN && !enableLighting && !doShadeMapping && bugs.Has(Draw::Bugs::PVR_UNUSED_DYNAMIC_UBO_OVERRUN);
 	int matUpdate = id.Bits(VS_BIT_MATERIAL_UPDATE, 3);
 
 	bool lightUberShader = id.Bit(VS_BIT_LIGHT_UBERSHADER) && enableLighting;  // checking lighting here for the shader test's benefit, in reality if ubershader is set, lighting is set.
@@ -151,6 +155,19 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	const char *shading = "";
 	if (compat.glslES30 || compat.shaderLanguage == GLSL_VULKAN)
 		shading = doFlatShading ? "flat " : "";
+
+	// The GE interpolates colors and fog linearly in screen space (GE probes exp54 and exp20-24; the
+	// software renderer does the same). Perspective-correct varyings give that when they carry value * w and w
+	// (v_fogdepth.y), which the fragment shader divides: both are linear in clip space, so it also holds where the
+	// GPU clips. Not at the near plane, where the GE gives the vertices clipping makes colors interpolated in clip
+	// space, so draws crossing it keep perspective-correct colors (w = 1). Only in the games flagged
+	// ScreenLinearColors: Spider-Man 3 has bogus colors on vertices far off screen and close to the camera
+	// (apparently from clipping them itself), which perspective correction pulls into view.
+	const bool screenLinearVaryings = gstate_c.Use(GPU_USE_SCREEN_LINEAR_COLOR);
+	const bool scaleByW = screenLinearVaryings && id.Bit(VS_BIT_SCREEN_LINEAR);
+	// Must match the fragment shader.
+	const char *colorPrecision = screenLinearVaryings ? "highp" : "lowp";
+	const char *fogType = screenLinearVaryings ? "vec2" : "float";
 
 	DoLightComputation doLight[4] = { LIGHT_OFF, LIGHT_OFF, LIGHT_OFF, LIGHT_OFF };
 	if (useHWTransform) {
@@ -176,8 +193,8 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	if (compat.shaderLanguage == GLSL_VULKAN) {
 		WRITE(p, "\n");
 
-		WRITE(p, "layout (std140, set = 0, binding = %d) uniform baseVars {\n%s};\n", DRAW_BINDING_DYNUBO_BASE, ub_baseStr);
-		if (enableLighting || doShadeMapping)
+		WRITE(p, "layout (std140, set = 0, binding = %d) uniform baseVars {\n%s%s};\n", DRAW_BINDING_DYNUBO_BASE, ub_baseStr, gstate_c.Use(GPU_USE_VIRTUAL_REALITY) ? ub_vrStr : "");
+		if (enableLighting || doShadeMapping || readUnusedLights)
 			WRITE(p, "layout (std140, set = 0, binding = %d) uniform lightVars {\n%s};\n", DRAW_BINDING_DYNUBO_LIGHT, ub_vs_lightsStr);
 
 		if (useHWTransform)
@@ -203,18 +220,22 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 			if (lmode && !useHWTransform)  // only software transform supplies color1 as vertex data
 				WRITE(p, "layout (location = %d) in vec3 color1;\n", (int)PspAttributeLocation::COLOR1);
 		}
+		if (cpuLit) {
+			WRITE(p, "layout (location = %d) in vec4 cpulit0;\n", (int)PspAttributeLocation::CPU_LIT0);
+			WRITE(p, "layout (location = %d) in vec4 cpulit1;\n", (int)PspAttributeLocation::CPU_LIT1);
+		}
 
 		// Centroid keeps them inside the primitive on pixels it only partly covers with MSAA, so that
 		// textures aren't sampled from outside the UV range. Without MSAA, it's the same as center.
 		const char *colorQualifier = *shading ? shading : "centroid ";
-		WRITE(p, "layout (location = 1) %sout lowp vec4 v_color0;\n", colorQualifier);
+		WRITE(p, "layout (location = 1) %sout %s vec4 v_color0;\n", colorQualifier, colorPrecision);
 		if (lmode) {
-			WRITE(p, "layout (location = 2) %sout lowp vec3 v_color1;\n", colorQualifier);
+			WRITE(p, "layout (location = 2) %sout %s vec3 v_color1;\n", colorQualifier, colorPrecision);
 		}
 
 		WRITE(p, "layout (location = 0) centroid out highp vec3 v_texcoord;\n");
 
-		WRITE(p, "layout (location = 3) out highp float v_fogdepth;\n");
+		WRITE(p, "layout (location = 3) out highp %s v_fogdepth;\n", fogType);
 
 		if (fsMinmaxDiscard || fsDepthClamp) {
 			WRITE(p, "layout (location = 4) out highp vec2 v_zw;\n");
@@ -234,6 +255,10 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 			}
 			if (hasColor || !useHWTransform) {
 				WRITE(p, "  vec4 color0 : COLOR0;\n");
+			}
+			if (cpuLit) {
+				WRITE(p, "  vec4 cpulit0 : COLOR2;\n");
+				WRITE(p, "  vec4 cpulit1 : COLOR3;\n");
 			}
 			if (hasNormal) {
 				WRITE(p, "  vec3 normal : NORMAL;\n");
@@ -270,7 +295,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 			WRITE(p, "  %svec3 v_color1    : COLOR1;\n", colorInterpolation);
 		}
 
-		WRITE(p, "  float v_fogdepth : TEXCOORD1;\n");
+		WRITE(p, "  %s v_fogdepth : TEXCOORD1;\n", fogType);
 		if (fsMinmaxDiscard || fsDepthClamp) {
 			WRITE(p, "  highp vec2 v_zw : TEXCOORD2;\n");
 		}
@@ -323,6 +348,11 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				*attrMask |= 1 << ATTR_COLOR1;
 			}
 		}
+		if (cpuLit) {
+			WRITE(p, "%s lowp vec4 cpulit0;\n", compat.attribute);
+			WRITE(p, "%s lowp vec4 cpulit1;\n", compat.attribute);
+			*attrMask |= (1 << ATTR_CPU_LIT0) | (1 << ATTR_CPU_LIT1);
+		}
 
 		WRITE(p, "uniform vec4 u_xywh;\n");
 		WRITE(p, "uniform float u_NaN;\n");
@@ -340,9 +370,6 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		if (useHWTransform) {
 			WRITE(p, "uniform vec3 u_vpScale;\n");
 			WRITE(p, "uniform vec3 u_vpOffset;\n");
-			if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
-				WRITE(p, "uniform mat4 u_proj_lens;\n");
-			}
 			WRITE(p, "uniform mat4 u_proj;\n");
 			*uniformMask |= DIRTY_VIEWPORT_UNIFORMS | DIRTY_PROJMATRIX;
 			// TODO: Use 4x3 matrices where possible (world and view and maybe tex, not proj).
@@ -399,11 +426,6 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 			}
 		}
 
-		if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
-			WRITE(p, "uniform lowp float u_scaleX;\n");
-			WRITE(p, "uniform lowp float u_scaleY;\n");
-		}
-
 		if (useHWTransform) {
 			WRITE(p, "uniform lowp vec4 u_matambientalpha;\n");  // matambient + matalpha
 			*uniformMask |= DIRTY_MATAMBIENTALPHA;
@@ -411,16 +433,16 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		WRITE(p, "uniform highp vec2 u_fogcoef;\n");
 		*uniformMask |= DIRTY_FOGCOEF;
 
-		WRITE(p, "%s%s lowp vec4 v_color0;\n", shading, compat.varying_vs);
+		WRITE(p, "%s%s %s vec4 v_color0;\n", shading, compat.varying_vs, colorPrecision);
 		if (lmode) {
-			WRITE(p, "%s%s lowp vec3 v_color1;\n", shading, compat.varying_vs);
+			WRITE(p, "%s%s %s vec3 v_color1;\n", shading, compat.varying_vs, colorPrecision);
 		}
 
 		WRITE(p, "%s %s vec3 v_texcoord;\n", compat.varying_vs, highpTexcoord ? "highp" : "mediump");
 
 		// See the fragment shader generator
-		if (highpFog) {
-			WRITE(p, "%s highp float v_fogdepth;\n", compat.varying_vs);
+		if (highpFog || screenLinearVaryings) {
+			WRITE(p, "%s highp %s v_fogdepth;\n", compat.varying_vs, fogType);
 		} else {
 			WRITE(p, "%s mediump float v_fogdepth;\n", compat.varying_vs);
 		}
@@ -472,6 +494,10 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				WRITE(p, "  vec3 color1 = In.color1;\n");
 			}
 		}
+		if (cpuLit) {
+			WRITE(p, "  vec4 cpulit0 = In.cpulit0;\n");
+			WRITE(p, "  vec4 cpulit1 = In.cpulit1;\n");
+		}
 		if (hasNormal) {
 			WRITE(p, "  vec3 normal = In.normal;\n");
 		}
@@ -498,7 +524,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		if (lmode) {
 			WRITE(p, "  %sv_color1 = color1;\n", compat.vsOutPrefix);
 		}
-		WRITE(p, "  %sv_fogdepth = fog;\n", compat.vsOutPrefix);
+		WRITE(p, "  %sv_fogdepth = %s;\n", compat.vsOutPrefix, screenLinearVaryings ? "vec2(fog, 1.0)" : "fog");
 
 		// If non-through, the viewport has already been applied here.
 		WRITE(p, "  vec4 outPos = position;\n");
@@ -523,8 +549,13 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 			}
 		}
 
-		WRITE(p, "  vec4 viewPos = vec4(mul(vec4(worldpos, 1.0), u_view).xyz, 1.0);\n");
-		if (useSimpleStereo) {
+		if (useSimpleStereo && gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
+			// Each eye's view comes from the headset (multiview, Vulkan).
+			WRITE(p, "  vec4 viewPos = vec4(mul(vec4(worldpos, 1.0), gl_ViewIndex == 0 ? u_view : u_viewR).xyz, 1.0);\n");
+		} else {
+			WRITE(p, "  vec4 viewPos = vec4(mul(vec4(worldpos, 1.0), u_view).xyz, 1.0);\n");
+		}
+		if (useSimpleStereo && !gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
 			float ipd = 0.065f;
 			float scale = 1.0f;
 			if (PSP_CoreParameter().compat.vrCompat().UnitsPerMeter > 0) {
@@ -537,6 +568,10 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
 			WRITE(p, "  vec4 outPos = mul(u_proj_lens, viewPos);\n");
 			WRITE(p, "  vec4 orgPos = mul(u_proj, viewPos);\n");
+			// Preserve game depth before clipping and viewport conversion. The VR lens
+			// changes XY, but depth must still agree with through-mode draws and clears,
+			// and go through the viewport's Z scale (often negative on the PSP).
+			WRITE(p, "  outPos.z = orgPos.z * (outPos.w / orgPos.w);\n");
 		} else {
 			WRITE(p, "  vec4 outPos = mul(u_proj, viewPos);\n");
 		}
@@ -794,6 +829,15 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 					WRITE(p, "  %sv_color0 = clamp(vec4(lightSum0.rgb + lightSum1, lightSum0.a), 0.0, 1.0);\n", compat.vsOutPrefix);
 				}
 			}
+			if (cpuLit) {
+				// Without lmode, the CPU summed the specular into cpulit0.
+				WRITE(p, "  if (cpulit1.a > 0.5) {\n");
+				WRITE(p, "    %sv_color0 = cpulit0;\n", compat.vsOutPrefix);
+				if (lmode) {
+					WRITE(p, "    %sv_color1 = cpulit1.rgb;\n", compat.vsOutPrefix);
+				}
+				WRITE(p, "  }\n");
+			}
 		} else {
 			// Lighting doesn't affect color.
 			if (hasColor) {
@@ -911,7 +955,11 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		}
 
 		// Compute fogdepth
-		WRITE(p, "  %sv_fogdepth = (viewPos.z + u_fogcoef.x) * u_fogcoef.y;\n", compat.vsOutPrefix);
+		if (screenLinearVaryings) {
+			WRITE(p, "  %sv_fogdepth = vec2((viewPos.z + u_fogcoef.x) * u_fogcoef.y, 1.0);\n", compat.vsOutPrefix);
+		} else {
+			WRITE(p, "  %sv_fogdepth = (viewPos.z + u_fogcoef.x) * u_fogcoef.y;\n", compat.vsOutPrefix);
+		}
 	}
 
 	if (!isModeThrough) {
@@ -958,6 +1006,13 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	// for the two to agree, not PSP behavior. Z steps of a whole unit break decals (Star Wars Lethal
 	// Alliance).
 	WRITE(p, "  outPos.z = floor(outPos.z * 8.0 + 0.5) * 0.125;\n");
+	if (PSP_CoreParameter().compat.flags().SnapVertexXY && !isModeThrough) {
+		// The GE puts vertices on a 1/16 pixel grid, so two draws of the same geometry rasterize the same even when their
+		// matrices round differently, and an EQUAL depth test between them passes. Rounding came out closer to the PSP
+		// than flooring like the software renderer. Not for all games: across many dumps it moved blur and glow passes
+		// further from the PSP than it brought anything closer.
+		WRITE(p, "  outPos.xy = floor(outPos.xy * 16.0 + 0.5) * 0.0625;\n");
+	}
 	if (compat.bitwiseOps) {
 		WRITE(p, "  outPos.w = uintBitsToFloat((floatBitsToUint(outPos.w) + 128u) & 4294967040u);\n");
 	}
@@ -1000,15 +1055,25 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		WRITE(p, "  outPos.y *= -1.0;\n");
 	}
 
+	if (readUnusedLights) {
+		// Declaring the block isn't enough, it has to be read. The ambient alpha is never below zero.
+		WRITE(p, "  if (u_ambient.w < -1.0) outPos.x += 1.0;\n");
+	}
 	// We've named the output gl_Position in HLSL as well.
 	WRITE(p, "  %sgl_Position = outPos;\n", compat.vsOutPrefix);
 
-	if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
-		// Z correction for the depth buffer
-		if (useHWTransform) {
-			WRITE(p, "  %sgl_Position.z = orgPos.z / abs(orgPos.w) * abs(outPos.w);\n", compat.vsOutPrefix);
+	if (scaleByW) {
+		// Divided by the interpolated w in the fragment shader, for screen-linear values.
+		if (!doFlatShading) {
+			WRITE(p, "  %sv_color0 *= outPos.w;\n", compat.vsOutPrefix);
+			if (lmode) {
+				WRITE(p, "  %sv_color1 *= outPos.w;\n", compat.vsOutPrefix);
+			}
 		}
+		WRITE(p, "  %sv_fogdepth *= outPos.w;\n", compat.vsOutPrefix);
+	}
 
+	if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
 		// HUD scaling
 		WRITE(p, "  %sgl_Position.x *= u_scaleX;\n", compat.vsOutPrefix);
 		WRITE(p, "  %sgl_Position.y *= u_scaleY;\n", compat.vsOutPrefix);
@@ -1020,8 +1085,10 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		if (useHWTransform) {
 			WRITE(p, "  %sgl_Position.z = nearPlaneZ;\n", compat.vsOutPrefix);
 		} else {
-			// Software transform has clipped against the near plane already.
-			WRITE(p, "  %sgl_Position.z = (u_minZmaxZ.x + u_minZmaxZ.y) * (0.5 / 65536.0) * outPos.w;\n", compat.vsOutPrefix);
+			// Software transform has clipped against the near plane already, so put it in the middle of the depth
+			// range. The middle of minz-maxz is on the near plane when both are 0 (Need for Speed Shift's sky), and
+			// Mali-T830 then clips parts of it away.
+			WRITE(p, "  %sgl_Position.z = 0.5 * outPos.w;\n", compat.vsOutPrefix);
 		}
 	}
 

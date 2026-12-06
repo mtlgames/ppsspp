@@ -17,6 +17,10 @@ You need this whenever the answer to "what does the hardware actually do?" isn't
   On macOS it lives in `~/pspdev` by default and is *not* on `PATH`, so prefix commands with
   `PATH="$HOME/pspdev/bin:$PATH"` or export it once per shell. On macOS you also need
   `brew install libusb-compat`; on Windows, the libusbK driver via Zadig.
+- **On Windows, all of it runs in WSL**, not in Git Bash or PowerShell: the toolchain is in WSL's
+  `~/pspdev`, and the PSP is passed through to WSL with usbipd-win (see "Under WSL" below). Run
+  `gentest.py`, `pspsh` and `make` with `wsl.exe bash -lc '...'` from the repo's `/mnt/c/...` path.
+  `usbipd.exe list` on the Windows side shows whether the PSP ("PSP Type B") is attached to WSL.
 
 Ask the user to connect the PSP and start PSPLink - you can't do it for them. To confirm it's
 there before touching anything else:
@@ -61,8 +65,22 @@ isn't running or the USB driver didn't bind.
 **Under WSL** the PSP first has to be passed through from Windows with usbipd-win (steps 10-12 of
 <https://pspdev.github.io/psplink/windows.html>). `Tools/psplink_wsl.sh` does that and then starts
 `usbhostfs_pc` in the current directory, so run it from `pspautotests` in place of the
-`usbhostfs_pc` line above. It asks for a UAC prompt the first time the PSP is shared, and re-attaches
-after a PSPLink reset or a move to another USB port.
+`usbhostfs_pc` line above. It asks for a UAC prompt the first time a PSP is shared, and re-attaches
+after a PSPLink reset or a move to another USB port. Running it again is safe, and fixes whatever
+has dropped.
+
+**Two PSPs** (one on 6.60, one on 6.61) can be connected at once. The script then starts a second
+bridge on port 4000 serving `tests/`, and ends by printing which firmware is on which port:
+
+```
+Port 3000: firmware 6.6.0, host0: is /mnt/c/dev/ppsspp/pspautotests
+Port 4000: firmware 6.6.1, host0: is /mnt/c/dev/ppsspp/pspautotests/tests
+```
+
+`gentest.py -p 4000` records on the second PSP. Which PSP gets which port can change after a
+reconnect, so check that output (or `pspsh -p PORT -e pspver`) before recording. Record on 6.61 (see
+below), and when a result might depend on the firmware, run it on both. The one-test-at-a-time rule
+holds across the two PSPs too, except for the paired tests below, whose `record.py` runs both sides.
 
 ## How a test reports its results
 
@@ -292,6 +310,47 @@ hardware preserves the original case in `d_name` (`readme.txt`) where PPSSPP upp
 (`README.TXT`), and hardware appends `~1` to the short name of any name that isn't already valid
 uppercase 8.3 (`readme.txt` -> `README~1.TXT`, `MiXeD.txt` -> `MIXED~1.TXT`) where PPSSPP only does
 so on a collision.
+
+## Tests that need two PSPs
+
+The ad hoc tests in `tests/net/adhoc/pair` and `tests/net/inet/pair` need two consoles talking to each
+other. Each test is two programs, `X_host` and `X_client`, built from one `X.inc`, each with its own
+`.expected`. They print only relative facts ("peer", "local"), so the files don't depend on which
+console ran which side.
+
+Both PSPs are connected over USB, each with its own bridge, and the second bridge needs its own base
+port (a bridge takes 8 ports from its base, so 3001 is taken) and its own root, so the two consoles'
+`__testoutput.txt` don't collide. Under WSL, `Tools/psplink_wsl.sh` sets that up (see above).
+Elsewhere:
+
+```bash
+cd pspautotests && usbhostfs_pc -b 3000 &
+cd pspautotests/tests && usbhostfs_pc -b 4000 . &
+```
+
+Which console each bridge claims isn't up to you, and can change after a reconnect; check with
+`pspsh -p 3000 -e pspver`. Then record both sides at once:
+
+```bash
+python3 tests/net/adhoc/pair/record.py --host-port 3000 basic
+python3 tests/net/adhoc/pair/record.py --host-port 3000 net/inet/pair/lan
+```
+
+This is the one case where two test programs run at once - one per console, never two on one PSP.
+Things learned the hard way:
+
+- **Sync the two sides, don't sleep.** `pair.h` has `pairSync(step)`, which exchanges step numbers over a
+  PDP port until both sides have reached the same point. Anything that depends on how fast the other
+  side gets somewhere is a flaky test.
+- **Print buckets, not counts or times.** Radio loss and timing vary: print "45 or more of 50", "1-2s".
+- **Run each pair test twice** and diff the results before believing them.
+- **make doesn't track `.inc` and header dependencies by itself**; the Makefiles here add them. Without
+  that, a change to `pair.h` silently runs the old binary.
+- **Real access points need slack.** The first unicast to a new IP can be lost while ARP resolves, and a
+  weak signal stalls TCP for seconds.
+
+To run the same tests on several PPSSPP instances, see `Tools/adhoc_multi.py` and
+[pspautotests.md](pspautotests.md#multi-console-ad-hoc-tests).
 
 ## Committing
 

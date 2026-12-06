@@ -92,7 +92,7 @@ static void __MicBlockingResume(u64 userdata, int cyclesLate) {
 
 		if (Microphone::isHaveDevice()) {
 			const u64 retries = userdata >> 32;
-			if (micPolling && Microphone::getReadMicDataLength() < (u32)iter->needSize && retries < MIC_JITTER_US / MIC_POLL_INTERVAL_US) {
+			if (micPolling && (u32)Microphone::getReadMicDataLength() < (u32)iter->needSize && retries < (u64)(MIC_JITTER_US / MIC_POLL_INTERVAL_US)) {
 				CoreTiming::ScheduleEvent(usToCycles(MIC_POLL_INTERVAL_US), eventMicBlockingResume, (u32)threadID | ((retries + 1) << 32));
 				iter++;
 				continue;
@@ -168,6 +168,10 @@ void __UsbMicDoState(PointerWrap &p) {
 	Do(p, waitingThreads);
 	Do(p, isNeedInput);
 	Do(p, curSampleRate);
+	if (curSampleRate == 0) {
+		// Old states could have one, from before __MicInput checked it.
+		curSampleRate = 44100;
+	}
 	Do(p, curChannels);
 	Do(p, micState);
 	if (s > 1) {
@@ -433,6 +437,14 @@ void Microphone::onMicDeviceChange() {
 }
 
 u32 __MicInput(u32 maxSamples, u32 sampleRate, u32 bufAddr, MICTYPE type, bool block) {
+	// The camera mic passes these straight through (sceAudioInput checks them first). The wait below
+	// divides by the rate, and the size sizes a host buffer.
+	if (sampleRate == 0) {
+		return SCE_ERROR_USBMIC_INVALID_SAMPLERATE;
+	}
+	if (maxSamples == 0 || maxSamples > 0x100000) {
+		return SCE_ERROR_USBMIC_INVALID_MAX_SAMPLES;
+	}
 	if (micPolling && curSampleRate != sampleRate) {
 		Microphone::stopMic();
 	}
@@ -472,9 +484,11 @@ u32 __MicInput(u32 maxSamples, u32 sampleRate, u32 bufAddr, MICTYPE type, bool b
 	MicWaitInfo waitInfo = { __KernelGetCurThread(), bufAddr, size, sampleRate };
 	waitingThreads.push_back(waitInfo);
 	DEBUG_LOG(Log::HLE, "MicInputBlocking: blocking thread(%d)", (int)__KernelGetCurThread());
-	__KernelWaitCurThread(WAITTYPE_MICINPUT, 1, size, 0, false, "blocking microphone");
+	// The wait value is what the thread gets back when it's woken.
+	const u32 result = type == CAMERAMIC ? size : maxSamples;
+	__KernelWaitCurThread(WAITTYPE_MICINPUT, 1, result, 0, false, "blocking microphone");
 
-	return type == CAMERAMIC ? size : maxSamples;
+	return result;
 }
 
 // A non-blocking input keeps filling its buffer from addAudioData() after it returns.
@@ -482,7 +496,7 @@ static bool MicInputPending() {
 	return Microphone::isHaveDevice() && readMicDataLength < numNeedSamples * 2;
 }
 
-bool __MicWaitInputEnd() {
+bool __MicWaitInputEnd(u32 result) {
 	if (!MicInputPending()) {
 		return false;
 	}
@@ -492,7 +506,7 @@ bool __MicWaitInputEnd() {
 	MicWaitInfo waitInfo = { __KernelGetCurThread(), curTargetAddr, (int)size, curSampleRate };
 	waitingThreads.push_back(waitInfo);
 	DEBUG_LOG(Log::HLE, "MicWaitInputEnd: blocking thread(%d)", (int)__KernelGetCurThread());
-	__KernelWaitCurThread(WAITTYPE_MICINPUT, 1, 0, 0, false, "microphone input end");
+	__KernelWaitCurThread(WAITTYPE_MICINPUT, 1, result, 0, false, "microphone input end");
 	return true;
 }
 
