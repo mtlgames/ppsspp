@@ -93,6 +93,12 @@ for it:
 8. **Update submodules when you start working.** Run `git submodule update --init --recursive`
    before anything else, and again after switching or rebasing branches, so that builds and tests
    use the submodule commits the branch records.
+9. **Pin every dependency.** CI container images go by digest, GitHub Actions and fetched sources
+   by commit or tag, and tools and packages by exact version. Something published only as
+   `:latest` changes under us (the Switch 2 libretro image did, on 2026-12-07, and broke the
+   build). Move a pin on purpose, after a build against the new version. System libraries on Linux
+   (SDL3 and the like) are fine unpinned. Where a pin would do more harm than good (a published
+   image that should get security updates, say), leave it unpinned with a comment saying why.
 
 ## Core Safety Checks
 
@@ -105,11 +111,12 @@ for it:
    to forget: put it last in the array even when alphabetical or NID order would put it elsewhere,
    and even when the array is otherwise tidily sorted. The same rule governs the order of
    `Register_*()` calls in `Core/HLE/HLETables.cpp` - new modules go at the very end.
-4. **Changing a shader cache key means bumping `CACHE_VERSION`, in both the OpenGL and Vulkan
-   caches** (`GPU/GLES/ShaderManagerGLES.cpp` and `GPU/Vulkan/ShaderManagerVulkan.cpp`). Their
+4. **Changing a shader cache key means bumping the cache version, in the OpenGL, Vulkan and Metal
+   caches** (`CACHE_VERSION` in `GPU/GLES/ShaderManagerGLES.cpp` and
+   `GPU/Vulkan/ShaderManagerVulkan.cpp`, `METAL_CACHE_VERSION` in `GPU/Metal/GPU_Metal.mm`). Their
    on-disk caches store raw key bits with nothing to tell an old layout from a new one. OpenGL
-   stores `VShaderID`/`FShaderID`, and Vulkan stores those plus `VulkanPipelineKey` (the raster
-   state key and the decoded vertex format ID). So adding, removing, moving or reinterpreting any
+   stores `VShaderID`/`FShaderID`, and Vulkan and Metal store those plus their pipeline keys (the
+   raster state key and the decoded vertex format ID). So adding, removing, moving or reinterpreting any
    of those bits needs the bump, or an old cache precompiles shaders for keys that now mean
    something else, including combinations the generators assert on. D3D11 doesn't store shader IDs
    on disk. Keys that only live in memory, like `SamplerCacheKey`, don't need a bump.
