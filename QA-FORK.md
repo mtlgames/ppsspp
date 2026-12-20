@@ -3,9 +3,9 @@
 Publishes Windows builds of `PPSSPPHeadless` (upstream ships none) for scripted test runs driven over the WebSocket
 debugger, by a harness such as the translate-retro-game skill's `psp.py`.
 
-## Changes from upstream (qa-3)
+## Changes from upstream (qa-4)
 
-Only debugger latency; emulation and rendering are untouched (shots, states and RAM match qa-2 for the same input).
+Only debugger latency; emulation and rendering are untouched (shots, states and RAM match qa-3 for the same input).
 A scripted client stops the CPU hundreds of times a run, and each stop or shot used to idle on a poll:
 
 - `Core/Debugger/WebSocket.cpp`: while the CPU runs, the connection polls every 1 ms instead of 1/60 s. The stop it
