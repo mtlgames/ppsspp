@@ -16,7 +16,8 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
-#include <png.h>
+#include <cstring>
+#include <vector>
 #include <zlib.h>
 #include "Common/Data/Encoding/Base64.h"
 #include "Common/StringUtils.h"
@@ -63,22 +64,51 @@ static bool StreamBufferToDataURI(DebuggerRequest &req, const GPUDebugBuffer &bu
 		h = totalPixels / w;
 	}
 
-	png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-	if (!png_ptr) {
-		req.Fail("Internal error setting up PNG encoder (png_ptr)");
+	// The whole image through one deflate call: libpng fed zlib a row per call, which spent ~30 ms of a
+	// 480x272 screenshot in zlib's fill_window (a scripted QA run takes hundreds). Same settings as before
+	// (level 1, Z_RLE, no filter), so the pixels are the same.
+	const u32 stride = includeAlpha ? w * 4 : w * 3;
+	std::vector<u8> raw((size_t)(stride + 1) * h);
+	for (u32 y = 0; y < h; ++y) {
+		raw[(size_t)y * (stride + 1)] = 0;
+		memcpy(&raw[(size_t)y * (stride + 1) + 1], buffer + (size_t)stride * y, stride);
+	}
+	delete [] flipbuffer;
+	z_stream zs{};
+	if (deflateInit2(&zs, 1, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
+		req.Fail("Internal error setting up PNG encoder (zlib)");
 		return false;
 	}
-	png_infop info_ptr = png_create_info_struct(png_ptr);
-	if (!info_ptr) {
-		png_destroy_write_struct(&png_ptr, nullptr);
-		req.Fail("Internal error setting up PNG encoder (info_ptr)");
+	std::vector<u8> png(8 + 25 + 12 + deflateBound(&zs, (uLong)raw.size()) + 12);
+	static const u8 sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+	memcpy(png.data(), sig, 8);
+	size_t pos = 8;
+	auto chunk = [&](const char *type, const u8 *data, u32 len) {
+		u8 *p = &png[pos];
+		p[0] = len >> 24; p[1] = len >> 16; p[2] = len >> 8; p[3] = len;
+		memcpy(p + 4, type, 4);
+		if (data && data != p + 8)
+			memcpy(p + 8, data, len);
+		const uLong crc = crc32(0, p + 4, len + 4);
+		p[8 + len] = crc >> 24; p[9 + len] = crc >> 16; p[10 + len] = crc >> 8; p[11 + len] = crc;
+		pos += 12 + len;
+	};
+	const u8 ihdr[13] = { u8(w >> 24), u8(w >> 16), u8(w >> 8), u8(w), u8(h >> 24), u8(h >> 16), u8(h >> 8), u8(h),
+		8, u8(includeAlpha ? 6 : 2), 0, 0, 0 };
+	chunk("IHDR", ihdr, 13);
+	zs.next_in = raw.data();
+	zs.avail_in = (uInt)raw.size();
+	zs.next_out = &png[pos + 8];
+	zs.avail_out = (uInt)(png.size() - pos - 8 - 12 - 12);
+	const int zr = deflate(&zs, Z_FINISH);
+	const u32 idatLen = (u32)zs.total_out;
+	deflateEnd(&zs);
+	if (zr != Z_STREAM_END) {
+		req.Fail("Internal error encoding PNG");
 		return false;
 	}
-
-	// Speed.  Wireless N should give 35 KB/ms.  For most devices, zlib/filters will cost more.
-	png_set_compression_strategy(png_ptr, Z_RLE);
-	png_set_compression_level(png_ptr, 1);
-	png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
+	chunk("IDAT", &png[pos + 8], idatLen);
+	chunk("IEND", nullptr, 0);
 
 	auto &json = req.Respond();
 	json.writeInt("width", w);
@@ -90,72 +120,7 @@ static bool StreamBufferToDataURI(DebuggerRequest &req, const GPUDebugBuffer &bu
 	// Start a value...
 	json.writeRaw("uri", "");
 	req.Flush();
-	// Now we'll write it directly to the stream.
-	req.ws->AddFragment(false, "\"data:image/png;base64,");
-
-	struct Context {
-		DebuggerRequest *req;
-		uint8_t buf[3];
-		size_t bufSize;
-	};
-	Context ctx = { &req, {}, 0 };
-
-	auto write = [](png_structp png_ptr, png_bytep data, png_size_t length) {
-		auto ctx = (Context *)png_get_io_ptr(png_ptr);
-		auto &req = *ctx->req;
-
-		// If we buffered some bytes, fill to 3 bytes for a clean base64 encode.
-		// This way we don't have padding.
-		while (length > 0 && ctx->bufSize > 0 && ctx->bufSize != 3) {
-			ctx->buf[ctx->bufSize++] = data[0];
-			data++;
-			length--;
-		}
-
-		if (ctx->bufSize == 3) {
-			req.ws->AddFragment(false, Base64Encode(ctx->buf, ctx->bufSize));
-			ctx->bufSize = 0;
-		}
-		_assert_(ctx->bufSize == 0 || length == 0);
-
-		// Save bytes that would result in padding for next time.
-		size_t toBuffer = length % 3;
-		for (size_t i = 0; i < toBuffer; ++i) {
-			ctx->buf[i] = data[length - toBuffer + i];
-			ctx->bufSize++;
-		}
-
-		if (length > toBuffer) {
-			req.ws->AddFragment(false, Base64Encode(data, length - toBuffer));
-		}
-	};
-	auto flush = [](png_structp png_ptr) {
-		// Nothing, just here to prevent stdio flush.
-	};
-
-	png_bytep *row_pointers = new png_bytep[h];
-	u32 stride = includeAlpha ? w * 4 : w * 3;
-	for (u32 i = 0; i < h; ++i) {
-		row_pointers[i] = (u8 *)buffer + stride * i;
-	}
-
-	png_set_write_fn(png_ptr, &ctx, write, flush);
-	int colorType = includeAlpha ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB;
-	png_set_IHDR(png_ptr, info_ptr, w, h, 8, colorType, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-	png_set_rows(png_ptr, info_ptr, row_pointers);
-	png_write_png(png_ptr, info_ptr, PNG_TRANSFORM_IDENTITY, nullptr);
-
-	png_destroy_write_struct(&png_ptr, &info_ptr);
-	delete [] row_pointers;
-	delete [] flipbuffer;
-
-	if (ctx.bufSize > 0) {
-		req.ws->AddFragment(false, Base64Encode(ctx.buf, ctx.bufSize));
-		ctx.bufSize = 0;
-	}
-
-	// End the string.
-	req.ws->AddFragment(false, "\"");
+	req.ws->AddFragment(false, "\"data:image/png;base64," + Base64Encode(png.data(), pos) + "\"");
 	return true;
 }
 

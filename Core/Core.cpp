@@ -161,12 +161,11 @@ void Core_RunOnCPUThread(std::function<void()> func) {
 
 	std::unique_lock<std::mutex> guard(g_cpuQueueMutex);
 	g_cpuQueue.push_back(task);
-	if (!System_GetPropertyBool(SystemProperty::SYSPROP_IS_HEADLESS)) {
-		// Do this with g_cpuQueueMutex held: the CPU thread checks that queue before it decides to
-		// sleep, so waking it after the push (and before we block) can't leave it asleep on a task
-		// that's already there.
-		Core_WakeIdleCPUThread();
-	}
+	// Do this with g_cpuQueueMutex held: the CPU thread checks that queue before it decides to
+	// sleep, so waking it after the push (and before we block) can't leave it asleep on a task
+	// that's already there. Headless too: a scripted debugger client otherwise waits out the idle
+	// wait on every request.
+	Core_WakeIdleCPUThread();
 	g_cpuQueueCond.wait(guard, [&] { return task->done; });
 }
 

@@ -164,6 +164,8 @@ static bool RequestPauseAction(PauseAction act) {
 	_dbg_assert_(strcmp(GetCurrentThreadName(), "EmuThread") != 0);
 
 	SetPauseAction(act);
+	// A CPU-stepping emu thread sits in its idle wait otherwise, and runs the action only when that times out.
+	Core_WakeIdleCPUThread();
 
 	std::unique_lock<std::mutex> guard(actionLock);
 	while (!actionComplete) {

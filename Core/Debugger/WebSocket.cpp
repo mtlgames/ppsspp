@@ -382,7 +382,10 @@ void HandleDebuggerRequest(const http::ServerRequest &request) {
 	// Don't out-line the highActivity check, it needs to recompute on every lap.
 	constexpr float lowActivityPollTimeStep = 1.0f / 60.0f;
 	constexpr float highActivityPollTimeStep = 1.0f / 1000.0f;
-	while (ws->Process(highActivity ? highActivityPollTimeStep : lowActivityPollTimeStep)) {
+	// While the CPU runs, the stop it is heading for (cpu.runUntilTime, a step, a breakpoint) reaches the sink
+	// with nothing on the socket to wake select(): at the slow poll every scripted stop waited up to 1/60 s.
+	auto running = [] { return coreState == CORE_RUNNING_CPU || coreState == CORE_RUNNING_GE || coreState == CORE_NEXTFRAME; };
+	while (ws->Process(highActivity || running() ? highActivityPollTimeStep : lowActivityPollTimeStep)) {
 		// These send events that aren't just responses to requests
 
 		// The client can explicitly ask not to be notified about some events
